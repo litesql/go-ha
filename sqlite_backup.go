@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 )
 
 func BackupWithAdapter[T any](
@@ -34,18 +35,17 @@ func BackupWithAdapter[T any](
 		return err
 	}
 
-	var isMemDB bool
+	var filename string
 	if fnGetter, ok := any(sqliteSrcConn).(interface{ GetFilename(string) string }); ok {
-		isMemDB = fnGetter.GetFilename("") == ""
+		filename = fnGetter.GetFilename("")
 	} else {
-		var filename string
 		if err := srcConn.QueryRowContext(ctx, "SELECT file FROM pragma_database_list WHERE name = ?", "main").Scan(&filename); err != nil {
 			return err
 		}
-		isMemDB = filename == ""
 	}
 
-	if isMemDB {
+	// is memDB
+	if filename == "" {
 		data, err := serialize(sqliteSrcConn)
 		if err != nil {
 			return err
@@ -58,7 +58,7 @@ func BackupWithAdapter[T any](
 		return writeErr
 	}
 
-	dest, err := os.CreateTemp("", "ha-*.db")
+	dest, err := os.CreateTemp(filepath.Dir(filename), "ha-*.db")
 	if err != nil {
 		return err
 	}

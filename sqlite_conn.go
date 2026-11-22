@@ -13,8 +13,10 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	lru "github.com/hashicorp/golang-lru/v2"
 	sqlv1 "github.com/litesql/go-ha/api/sql/v1"
 	haconnect "github.com/litesql/go-ha/connect"
 	"google.golang.org/grpc"
@@ -26,7 +28,24 @@ import (
 
 var ErrTimedOut = errors.New("Timed out")
 
-var queryRouterHintMatcher = regexp.MustCompile(`(?i)/\*\+\s*db=(.*?)\s*\*/`).FindStringSubmatch
+const defaultGrpcQueryChunkSize = 512
+
+var (
+	queryRouterHintMatcher = regexp.MustCompile(`(?i)/\*\+\s*db=(.*?)\s*\*/`).FindStringSubmatch
+	routerRegexCache, _    = lru.New[string, *regexp.Regexp](256)
+)
+
+func compileCachedQueryRouter(pattern string) (*regexp.Regexp, error) {
+	if re, ok := routerRegexCache.Get(pattern); ok {
+		return re, nil
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, err
+	}
+	routerRegexCache.Add(pattern, re)
+	return re, nil
+}
 
 type sqliteContextKey int
 
@@ -44,6 +63,115 @@ type SQLiteConn interface {
 	Deserialize(b []byte, schema string) error
 }
 
+// grpcRedirectSession manages a single bidirectional gRPC Query stream to the active leader,
+// serializing requests and keepalive pings so responses can never interleave or leak goroutines.
+type grpcRedirectSession struct {
+	target    string
+	cc        *grpc.ClientConn
+	stream    grpc.BidiStreamingClient[sqlv1.QueryRequest, sqlv1.QueryResponse]
+	sendMu    sync.Mutex
+	resCh     chan *sqlv1.QueryResponse
+	closeCh   chan struct{}
+	closeOnce sync.Once
+	broken    atomic.Bool
+}
+
+func newGrpcRedirectSession(target string, insecureFlag bool, token string) (*grpcRedirectSession, error) {
+	var dialOpts []grpc.DialOption
+	if insecureFlag {
+		dialOpts = append(dialOpts, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	} else {
+		dialOpts = append(dialOpts, grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{})))
+	}
+	if token != "" {
+		dialOpts = append(dialOpts, grpc.WithPerRPCCredentials(grpcCredentials{token: token}))
+	}
+
+	cc, err := grpc.NewClient(target, dialOpts...)
+	if err != nil {
+		slog.Debug("connect to grpc", "target", target, "error", err)
+		return nil, driver.ErrBadConn
+	}
+	client := sqlv1.NewDatabaseServiceClient(cc)
+	stream, err := client.Query(context.Background())
+	if err != nil {
+		_ = cc.Close()
+		slog.Debug("query over grpc", "target", target, "error", err)
+		return nil, driver.ErrBadConn
+	}
+
+	sess := &grpcRedirectSession{
+		target:  target,
+		cc:      cc,
+		stream:  stream,
+		resCh:   make(chan *sqlv1.QueryResponse, 1),
+		closeCh: make(chan struct{}),
+	}
+
+	go sess.recvLoop()
+	go sess.pingLoop()
+	return sess, nil
+}
+
+func (s *grpcRedirectSession) recvLoop() {
+	for {
+		msg, err := s.stream.Recv()
+		if err != nil {
+			s.broken.Store(true)
+			if err != io.EOF {
+				st, ok := status.FromError(err)
+				if !ok || st.Code() != codes.Canceled {
+					slog.Debug("failed to receive message", "error", err)
+					select {
+					case s.resCh <- &sqlv1.QueryResponse{Error: err.Error()}:
+					default:
+					}
+				}
+			}
+			s.close()
+			return
+		}
+		select {
+		case s.resCh <- msg:
+		case <-s.closeCh:
+			return
+		}
+	}
+}
+
+func (s *grpcRedirectSession) pingLoop() {
+	ticker := time.NewTicker(25 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.closeCh:
+			return
+		case <-ticker.C:
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			_, err := s.send(ctx, &sqlv1.QueryRequest{
+				Type: sqlv1.QueryType_QUERY_TYPE_PING,
+			})
+			cancel()
+			if err != nil {
+				slog.Debug("failed to ping leader stream", "error", err)
+				s.broken.Store(true)
+				_ = s.close()
+				return
+			}
+		}
+	}
+}
+
+func (s *grpcRedirectSession) close() error {
+	var err error
+	s.closeOnce.Do(func() {
+		close(s.closeCh)
+		_ = s.stream.CloseSend()
+		err = s.cc.Close()
+	})
+	return err
+}
+
 type Conn struct {
 	SQLiteConn
 
@@ -55,8 +183,9 @@ type Conn struct {
 	changeSet      *ChangeSet
 	enableRedirect bool
 
+	redirectMu            sync.Mutex
 	currentRedirectTarget string
-	grpcClientConn        *grpc.ClientConn
+	redirectSession       *grpcRedirectSession
 
 	reqCh chan *sqlv1.QueryRequest
 	resCh chan *sqlv1.QueryResponse
@@ -67,7 +196,7 @@ type Conn struct {
 
 	txseqTracker TxSeqTracker
 
-	invalid bool
+	invalid atomic.Bool
 
 	proxiedTxExecer           ProxiedQuerierExecer
 	currentWritePosition      uint64
@@ -152,6 +281,11 @@ func (c *Conn) ExecContext(ctx context.Context, query string, args []driver.Name
 	ctx, finish := c.telemetry.startOperation(ctx, "exec")
 	defer func() { finish(retErr) }()
 	c.context = ctx
+
+	if !LocalDB(ctx) && !c.activeTransaction {
+		_ = c.ensureRedirectSession()
+	}
+
 	var (
 		modifies bool
 		stmts    []*Statement
@@ -174,9 +308,8 @@ func (c *Conn) ExecContext(ctx context.Context, query string, args []driver.Name
 					res, err2 := c.proxiedQuerierExecer().ExecContext(ctx, query, toSqlValues(args)...)
 					if err2 != nil {
 						return nil, errors.Join(err, err2)
-					} else {
-						c.updateProxiedPosition(ctx)
 					}
+					c.updateProxiedPosition(ctx)
 					return res, nil
 				}
 			}
@@ -238,7 +371,45 @@ func (c *Conn) Exec(query string, args []driver.Value) (driver.Result, error) {
 }
 
 func (c *Conn) IsValid() bool {
-	return !c.invalid
+	return !c.invalid.Load()
+}
+
+func (c *Conn) waitForTxSeq(ctx context.Context, targetSeq uint64) bool {
+	if c.txseqTracker == nil || c.txseqTracker.LatestSeq() >= targetSeq {
+		return true
+	}
+	ctxTimeout, cancel := context.WithTimeout(ctx, c.connector.GrpcTimeout())
+	defer cancel()
+
+	if notifier, ok := c.txseqTracker.(SequenceNotifier); ok {
+		for {
+			ch := notifier.SeqNotifyCh()
+			if c.txseqTracker.LatestSeq() >= targetSeq {
+				return true
+			}
+			if ch == nil {
+				break
+			}
+			select {
+			case <-ctxTimeout.Done():
+				return c.txseqTracker.LatestSeq() >= targetSeq
+			case <-ch:
+			}
+		}
+	}
+
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if c.txseqTracker.LatestSeq() >= targetSeq {
+			return true
+		}
+		select {
+		case <-ctxTimeout.Done():
+			return c.txseqTracker.LatestSeq() >= targetSeq
+		case <-ticker.C:
+		}
+	}
 }
 
 func (c *Conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (result driver.Rows, retErr error) {
@@ -247,6 +418,9 @@ func (c *Conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 	c.context = ctx
 	if LocalDB(ctx) {
 		return c.baseQueryContext(ctx, query, args)
+	}
+	if !c.activeTransaction {
+		_ = c.ensureRedirectSession()
 	}
 	var (
 		modifies bool
@@ -258,7 +432,7 @@ func (c *Conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 		if err != nil {
 			if c.redirectToGrpc(true) {
 				slog.Debug("invalid sqlite syntax, redirecting to leader", "error", err)
-				setOperationRoute(ctx, "proxied_db")
+				setOperationRoute(ctx, "leader_grpc")
 				res, err2 := c.redirectQuery(ctx, query, args)
 				if err2 != nil {
 					return nil, errors.Join(err, err2)
@@ -290,33 +464,16 @@ func (c *Conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 		return c.redirectQuery(ctx, query, args)
 	}
 
-	if c.txseq > 0 && c.txseqTracker.LatestSeq() < c.txseq {
-		ticker := time.NewTicker(time.Millisecond)
-		defer ticker.Stop()
-
-		ctxTimeout, cancel := context.WithTimeout(ctx, c.connector.GrpcTimeout())
-		defer cancel()
-	LOOP:
-		for {
-			if c.txseqTracker.LatestSeq() >= c.txseq {
-				break LOOP
-			}
-
-			select {
-			case <-ctxTimeout.Done():
-				if c.redirectToGrpc(true) {
-					return c.redirectQuery(ctx, query, args)
-				}
-				break LOOP
-			case <-ticker.C:
-			}
+	if c.txseq > 0 && !c.waitForTxSeq(ctx, c.txseq) {
+		if c.redirectToGrpc(true) {
+			return c.redirectQuery(ctx, query, args)
 		}
 	}
 	if len(stmts) == 1 && !c.ignoreQueryRouter(ctx) {
 		qr := c.connector.QueryRouter()
 		queryRouterExp := queryRouterHintMatcher(query)
 		if len(queryRouterExp) == 2 {
-			if exp, err := regexp.Compile(strings.TrimSpace(queryRouterExp[1])); err == nil {
+			if exp, err := compileCachedQueryRouter(strings.TrimSpace(queryRouterExp[1])); err == nil {
 				qr = exp
 			}
 		}
@@ -339,18 +496,16 @@ func (c *Conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 		return rows, err
 	}
 
-	if c.currentWritePosition == 0 || c.connector.ProxiedDB() == nil {
+	if c.currentWritePosition == 0 || c.connector.ProxiedDB() == nil || c.connector.ProxiedPositionProvider() == nil {
 		return c.queryLocal(ctx, query, args, modifies)
 	}
 
-	tickerRYW := time.NewTicker(time.Millisecond)
-	defer tickerRYW.Stop()
-
 	ctxRYWTimeout, cancel := context.WithTimeout(ctx, c.connector.GrpcTimeout())
 	defer cancel()
+	backoff := time.Millisecond
 LOOPRYW: // RYW = Read Your Writes
 	for {
-		replicaPosition, err := c.connector.ProxiedPositionProvider().ReplicaPosition(ctx)
+		replicaPosition, err := c.connector.ProxiedPositionProvider().ReplicaPosition(ctxRYWTimeout)
 		if err != nil {
 			slog.Debug("get replica position", "error", err)
 		}
@@ -359,10 +514,15 @@ LOOPRYW: // RYW = Read Your Writes
 			break LOOPRYW
 		}
 
+		timer := time.NewTimer(backoff)
 		select {
 		case <-ctxRYWTimeout.Done():
+			timer.Stop()
 			return c.redirectQueryToProxied(ctx, query, args)
-		case <-tickerRYW.C:
+		case <-timer.C:
+			if backoff < 10*time.Millisecond {
+				backoff *= 2
+			}
 		}
 	}
 	return c.queryLocal(ctx, query, args, modifies)
@@ -386,13 +546,14 @@ func (c *Conn) recoverTwoPhase(ctx context.Context) (retErr error) {
 	if LocalDB(ctx) {
 		return nil
 	}
+	recoverer, ok := c.connector.Publisher().(interface{ RecoverTwoPhaseCommits(context.Context) error })
+	if !ok {
+		return nil
+	}
 	ctx, finish := c.telemetry.startOperation(ctx, "transaction.2pc.recover")
 	setOperationRoute(ctx, "two_phase_commit")
 	defer func() { finish(retErr) }()
-	if recoverer, ok := c.connector.Publisher().(interface{ RecoverTwoPhaseCommits(context.Context) error }); ok {
-		return recoverer.RecoverTwoPhaseCommits(ctx)
-	}
-	return nil
+	return recoverer.RecoverTwoPhaseCommits(ctx)
 }
 
 func (c *Conn) execLocalTwoPhase(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
@@ -455,48 +616,116 @@ func (c *Conn) updateProxiedPosition(ctx context.Context) {
 	}
 }
 
-func (c *Conn) redirectExecToGrpc(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	setOperationRoute(ctx, "leader_grpc")
-	slog.Debug("Redirecting", "to", c.connector.LeaderProvider().RedirectTarget(), "query", query)
+func (c *Conn) sendRedirectRequest(ctx context.Context, req *sqlv1.QueryRequest) (*sqlv1.QueryResponse, error) {
+	c.redirectMu.Lock()
+	sess := c.redirectSession
+	c.redirectMu.Unlock()
+	if sess == nil {
+		if err := c.ensureRedirectSession(); err != nil {
+			return nil, err
+		}
+		c.redirectMu.Lock()
+		sess = c.redirectSession
+		c.redirectMu.Unlock()
+		if sess == nil {
+			return nil, driver.ErrBadConn
+		}
+	}
+
+	ctxTimeout, cancel := context.WithTimeout(ctx, c.connector.GrpcTimeout())
+	defer cancel()
+
+	res, err := sess.send(ctxTimeout, req)
+	if err != nil {
+		c.invalidateSession(sess)
+		if errors.Is(err, context.DeadlineExceeded) && c.activeTransaction {
+			return nil, ErrTimedOut
+		}
+		if c.activeTransaction {
+			return nil, ErrTimedOut
+		}
+		return nil, driver.ErrBadConn
+	}
+	return res, nil
+}
+
+func (s *grpcRedirectSession) send(ctx context.Context, req *sqlv1.QueryRequest) (*sqlv1.QueryResponse, error) {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+
+	if s.broken.Load() {
+		return nil, driver.ErrBadConn
+	}
+	select {
+	case <-s.closeCh:
+		return nil, driver.ErrBadConn
+	default:
+	}
+
+	if err := s.stream.Send(req); err != nil {
+		s.broken.Store(true)
+		_ = s.close()
+		return nil, driver.ErrBadConn
+	}
+
+	select {
+	case res := <-s.resCh:
+		if res == nil {
+			return nil, driver.ErrBadConn
+		}
+		return res, nil
+	case <-s.closeCh:
+		return nil, driver.ErrBadConn
+	case <-ctx.Done():
+		s.broken.Store(true)
+		_ = s.close()
+		return nil, ctx.Err()
+	}
+}
+
+func encodeNamedValuesProto(args []driver.NamedValue) ([]*sqlv1.NamedValue, error) {
 	params := make([]*sqlv1.NamedValue, len(args))
 	for i, arg := range args {
-		val, err := haconnect.ToAnypb(arg.Value)
+		typedVal, err := haconnect.ToTypedValue(arg.Value)
 		if err != nil {
 			return nil, err
 		}
 		params[i] = &sqlv1.NamedValue{
 			Name:    arg.Name,
 			Ordinal: int64(arg.Ordinal),
-			Value:   val,
+			Value:   typedVal,
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, c.connector.GrpcTimeout())
-	defer cancel()
+	return params, nil
+}
 
-	select {
-	case c.reqCh <- &sqlv1.QueryRequest{
+func (c *Conn) redirectExecToGrpc(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	setOperationRoute(ctx, "leader_grpc")
+	slog.Debug("Redirecting", "to", c.connector.LeaderProvider().RedirectTarget(), "query", query)
+	params, err := encodeNamedValuesProto(args)
+	if err != nil {
+		return nil, err
+	}
+
+	res, err := c.sendRedirectRequest(ctx, &sqlv1.QueryRequest{
 		Type:          sqlv1.QueryType_QUERY_TYPE_EXEC_UPDATE,
 		Sql:           query,
 		Params:        params,
 		ReplicationId: c.connector.ReplicationID(),
-	}:
-		res := <-c.resCh
-		if res.Error != "" {
-			return nil, errors.New(res.Error)
-		}
-		if res.Txseq > 0 {
-			c.txseq = res.Txseq
-		}
-		return sqliteResult{
-			lastInsertId: res.LastInsertId,
-			rowsAffected: res.RowsAffected,
-		}, nil
-	case <-ctx.Done():
-		if !c.activeTransaction {
-			return nil, driver.ErrBadConn
-		}
-		return nil, ErrTimedOut
+	})
+	if err != nil {
+		return nil, err
 	}
+	if res.Error != "" {
+		return nil, errors.New(res.Error)
+	}
+	if res.Txseq > 0 {
+		c.txseq = res.Txseq
+	}
+	return sqliteResult{
+		lastInsertId: res.LastInsertId,
+		rowsAffected: res.RowsAffected,
+	}, nil
 }
 
 func (c *Conn) proxiedQuerierExecer() ProxiedQuerierExecer {
@@ -515,65 +744,62 @@ func (c *Conn) redirectQueryToProxied(ctx context.Context, query string, args []
 
 	columns, err := rows.Columns()
 	if err != nil {
+		_ = rows.Close()
 		return nil, err
 	}
 
-	columnsCount := len(columns)
-	if columnsCount == 0 {
+	if len(columns) == 0 {
+		_ = rows.Close()
 		return nil, fmt.Errorf("no columns")
 	}
 
-	dataRows := make(chan []any, 1)
-	go func() {
-		defer func() {
-			rows.Close()
-			close(dataRows)
-		}()
-		for rows.Next() {
-			values := make([]any, columnsCount)
-			valuePtrs := make([]any, columnsCount)
-			for i := range values {
-				valuePtrs[i] = &values[i]
-			}
-			if err := rows.Scan(valuePtrs...); err != nil {
-				return
-			}
+	values := make([]any, len(columns))
+	valuePtrs := make([]any, len(columns))
+	for i := range values {
+		valuePtrs[i] = &values[i]
+	}
 
-			for i, val := range values {
-				if b, ok := val.([]uint8); ok {
-					values[i] = string(b)
-				}
-			}
-			dataRows <- values
-		}
-	}()
-
-	return &driverRows{columns: columns, data: dataRows}, nil
+	return &proxiedRows{
+		rows:      rows,
+		columns:   columns,
+		values:    values,
+		valuePtrs: valuePtrs,
+	}, nil
 }
 
-type driverRows struct {
-	columns []string
-	data    chan []any
-	index   int
+type proxiedRows struct {
+	rows      *sql.Rows
+	columns   []string
+	values    []any
+	valuePtrs []any
 }
 
-func (r *driverRows) Columns() []string {
+func (r *proxiedRows) Columns() []string {
 	return r.columns
 }
 
-func (r *driverRows) Next(dest []driver.Value) error {
-	values, ok := <-r.data
-	if !ok {
+func (r *proxiedRows) Next(dest []driver.Value) error {
+	if !r.rows.Next() {
+		if err := r.rows.Err(); err != nil {
+			return err
+		}
 		return io.EOF
 	}
-	for i := range len(values) {
-		dest[i] = values[i]
+	if err := r.rows.Scan(r.valuePtrs...); err != nil {
+		return err
+	}
+	for i, val := range r.values {
+		if b, ok := val.([]uint8); ok {
+			dest[i] = string(b)
+		} else {
+			dest[i] = val
+		}
 	}
 	return nil
 }
 
-func (r *driverRows) Close() error {
-	return nil
+func (r *proxiedRows) Close() error {
+	return r.rows.Close()
 }
 
 func (c *Conn) ignoreQueryRouter(ctx context.Context) bool {
@@ -593,27 +819,26 @@ func (c *Conn) BeginTx(ctx context.Context, opts driver.TxOptions) (tx driver.Tx
 	ctx, finish := c.telemetry.startOperation(ctx, "transaction.begin")
 	defer func() { finish(retErr) }()
 	c.context = ctx
+	if !LocalDB(ctx) {
+		_ = c.ensureRedirectSession()
+	}
 	if c.redirectToGrpc(true) {
 		setOperationRoute(ctx, "leader_grpc")
-		ctx, cancel := context.WithTimeout(ctx, c.connector.GrpcTimeout())
-		defer cancel()
-		select {
-		case c.reqCh <- &sqlv1.QueryRequest{
+		res, err := c.sendRedirectRequest(ctx, &sqlv1.QueryRequest{
 			Type:          sqlv1.QueryType_QUERY_TYPE_EXEC_UPDATE,
 			Sql:           "BEGIN",
 			ReplicationId: c.connector.ReplicationID(),
-		}:
-			res := <-c.resCh
-			if res.Error != "" {
-				return nil, errors.New(res.Error)
-			}
-			c.activeTransaction = true
-			return &txGRPC{
-				Conn: c,
-			}, nil
-		case <-ctx.Done():
+		})
+		if err != nil {
 			return nil, driver.ErrBadConn
 		}
+		if res.Error != "" {
+			return nil, errors.New(res.Error)
+		}
+		c.activeTransaction = true
+		return &txGRPC{
+			Conn: c,
+		}, nil
 	}
 	if c.connector.ProxiedDB() != nil && !LocalDB(ctx) {
 		setOperationRoute(ctx, "proxied_db")
@@ -647,46 +872,130 @@ func (c *Conn) Begin() (driver.Tx, error) {
 	return c.BeginTx(context.Background(), driver.TxOptions{})
 }
 
+func (s *grpcRedirectSession) sendStreamQuery(ctx context.Context, req *sqlv1.QueryRequest) (*sqlv1.QueryResponse, bool, error) {
+	s.sendMu.Lock()
+
+	if s.broken.Load() {
+		s.sendMu.Unlock()
+		return nil, false, driver.ErrBadConn
+	}
+	select {
+	case <-s.closeCh:
+		s.sendMu.Unlock()
+		return nil, false, driver.ErrBadConn
+	default:
+	}
+
+	if err := s.stream.Send(req); err != nil {
+		s.broken.Store(true)
+		_ = s.close()
+		s.sendMu.Unlock()
+		return nil, false, driver.ErrBadConn
+	}
+
+	select {
+	case res := <-s.resCh:
+		if res == nil {
+			s.sendMu.Unlock()
+			return nil, false, driver.ErrBadConn
+		}
+		if res.Error != "" || !res.HasMore {
+			s.sendMu.Unlock()
+			return res, false, nil
+		}
+		// Keep sendMu locked while multi-chunk query results are still streaming.
+		return res, true, nil
+	case <-s.closeCh:
+		s.sendMu.Unlock()
+		return nil, false, driver.ErrBadConn
+	case <-ctx.Done():
+		s.broken.Store(true)
+		_ = s.close()
+		s.sendMu.Unlock()
+		return nil, false, ctx.Err()
+	}
+}
+
+func (s *grpcRedirectSession) nextChunk(timeout time.Duration) (*sqlv1.QueryResponse, error) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case res := <-s.resCh:
+		if res == nil {
+			return nil, driver.ErrBadConn
+		}
+		return res, nil
+	case <-s.closeCh:
+		return nil, driver.ErrBadConn
+	case <-timer.C:
+		s.broken.Store(true)
+		_ = s.close()
+		return nil, ErrTimedOut
+	}
+}
+
 func (c *Conn) redirectQuery(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	setOperationRoute(ctx, "leader_grpc")
 	slog.Debug("Redirecting query", "to", c.connector.LeaderProvider().RedirectTarget(), "query", query)
-	params := make([]*sqlv1.NamedValue, len(args))
-	for i, arg := range args {
-		val, err := haconnect.ToAnypb(arg.Value)
-		if err != nil {
+	params, err := encodeNamedValuesProto(args)
+	if err != nil {
+		return nil, err
+	}
+
+	c.redirectMu.Lock()
+	sess := c.redirectSession
+	c.redirectMu.Unlock()
+	if sess == nil {
+		if err := c.ensureRedirectSession(); err != nil {
 			return nil, err
 		}
-		params[i] = &sqlv1.NamedValue{
-			Name:    arg.Name,
-			Ordinal: int64(arg.Ordinal),
-			Value:   val,
+		c.redirectMu.Lock()
+		sess = c.redirectSession
+		c.redirectMu.Unlock()
+		if sess == nil {
+			return nil, driver.ErrBadConn
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, c.connector.GrpcTimeout())
+
+	ctxTimeout, cancel := context.WithTimeout(ctx, c.connector.GrpcTimeout())
 	defer cancel()
-	select {
-	case c.reqCh <- &sqlv1.QueryRequest{
+
+	res, streamingLockHeld, err := sess.sendStreamQuery(ctxTimeout, &sqlv1.QueryRequest{
 		Type:          sqlv1.QueryType_QUERY_TYPE_EXEC_QUERY,
 		Sql:           query,
 		Params:        params,
 		ReplicationId: c.connector.ReplicationID(),
-	}:
-		res := <-c.resCh
-		if res.Error != "" {
-			return nil, errors.New(res.Error)
-		}
-		if res.Txseq > 0 {
-			c.txseq = res.Txseq
-		}
-		return &grpcRows{
-			data: res.ResultSet,
-		}, nil
-	case <-ctx.Done():
+		ChunkSize:     defaultGrpcQueryChunkSize,
+	})
+	if err != nil {
+		c.invalidateSession(sess)
 		if c.activeTransaction {
 			return nil, ErrTimedOut
 		}
 		return nil, driver.ErrBadConn
 	}
+	if res.Error != "" {
+		return nil, errors.New(res.Error)
+	}
+	if res.Txseq > 0 {
+		c.txseq = res.Txseq
+	}
+	var columns []string
+	if res.ResultSet != nil {
+		columns = res.ResultSet.GetColumns()
+	}
+	gr := &grpcRows{
+		columns: columns,
+		data:    res.ResultSet,
+		timeout: c.connector.GrpcTimeout(),
+	}
+	if streamingLockHeld {
+		gr.conn = c
+		gr.session = sess
+		gr.hasMore = true
+	}
+	return gr, nil
 }
 
 type txGRPC struct {
@@ -697,21 +1006,21 @@ func (tx *txGRPC) Commit() (retErr error) {
 	ctx, finish := tx.Conn.telemetry.startOperation(tx.Conn.Context(), "transaction.commit")
 	setOperationRoute(ctx, "leader_grpc")
 	defer func() { finish(retErr) }()
-	select {
-	case tx.reqCh <- &sqlv1.QueryRequest{
+	res, err := tx.Conn.sendRedirectRequest(ctx, &sqlv1.QueryRequest{
 		Type:          sqlv1.QueryType_QUERY_TYPE_EXEC_UPDATE,
 		Sql:           "COMMIT",
 		ReplicationId: tx.connector.ReplicationID(),
-	}:
-		res := <-tx.resCh
-		if res.Error != "" {
-			return errors.New(res.Error)
-		}
-		tx.Conn.activeTransaction = false
-	case <-time.After(tx.Conn.connector.GrpcTimeout()):
+	})
+	if err != nil {
 		return ErrTimedOut
 	}
-
+	if res.Error != "" {
+		return errors.New(res.Error)
+	}
+	if res.Txseq > 0 {
+		tx.Conn.txseq = res.Txseq
+	}
+	tx.Conn.activeTransaction = false
 	return nil
 }
 
@@ -719,20 +1028,18 @@ func (tx *txGRPC) Rollback() (retErr error) {
 	ctx, finish := tx.Conn.telemetry.startOperation(tx.Conn.Context(), "transaction.rollback")
 	setOperationRoute(ctx, "leader_grpc")
 	defer func() { finish(retErr) }()
-	select {
-	case tx.reqCh <- &sqlv1.QueryRequest{
+	res, err := tx.Conn.sendRedirectRequest(ctx, &sqlv1.QueryRequest{
 		Type:          sqlv1.QueryType_QUERY_TYPE_EXEC_UPDATE,
 		Sql:           "ROLLBACK",
 		ReplicationId: tx.connector.ReplicationID(),
-	}:
-		res := <-tx.resCh
-		if res.Error != "" {
-			return errors.New(res.Error)
-		}
-		tx.Conn.activeTransaction = false
-	case <-time.After(tx.connector.GrpcTimeout()):
+	})
+	if err != nil {
 		return ErrTimedOut
 	}
+	if res.Error != "" {
+		return errors.New(res.Error)
+	}
+	tx.Conn.activeTransaction = false
 	return nil
 }
 
@@ -757,7 +1064,7 @@ func (tx *txLocal) Commit() (retErr error) {
 		tx.c.context = ctx
 		tx.c.activeTransaction = false
 	}
-	if tx.c == nil || LocalDB(tx.ctx) {
+	if tx.c == nil || LocalDB(ctx) {
 		return tx.Tx.Commit()
 	}
 	preparer, ok := tx.c.connector.Publisher().(TwoPhaseCommitPreparer)
@@ -992,19 +1299,30 @@ func (tx *txProxied) Rollback() (retErr error) {
 }
 
 func (c *Conn) ResetSession(ctx context.Context) error {
+	if c.invalid.Load() {
+		return driver.ErrBadConn
+	}
 	c.context = nil
 	c.activeTransaction = false
 	c.currentWritePosition = 0
 	c.latestTransactionPosition = 0
 	c.proxiedTxExecer = nil
+	if c.enableRedirect {
+		return c.ensureRedirectSession()
+	}
 	return nil
 }
 
 func (c *Conn) Close() error {
 	c.context = nil
 	var err error
-	if c.grpcClientConn != nil {
-		err = c.grpcClientConn.Close()
+	c.redirectMu.Lock()
+	sess := c.redirectSession
+	c.redirectSession = nil
+	c.currentRedirectTarget = ""
+	c.redirectMu.Unlock()
+	if sess != nil {
+		err = sess.close()
 	}
 	return errors.Join(err, c.SQLiteConn.Close())
 }
@@ -1014,121 +1332,91 @@ func (c *Conn) Mutex() *sync.Mutex {
 }
 
 func (c *Conn) redirectToGrpc(modifies bool) bool {
-	return (modifies || c.activeTransaction) && c.enableRedirect && !c.connector.LeaderProvider().IsLeader() && c.currentRedirectTarget != ""
+	if !(modifies || c.activeTransaction) || !c.enableRedirect {
+		return false
+	}
+	lp := c.connector.LeaderProvider()
+	if lp == nil || lp.IsLeader() {
+		return false
+	}
+	c.redirectMu.Lock()
+	target := c.currentRedirectTarget
+	c.redirectMu.Unlock()
+	return target != ""
+}
+
+func (c *Conn) invalidateSession(failed *grpcRedirectSession) {
+	c.redirectMu.Lock()
+	if c.redirectSession == failed {
+		c.redirectSession = nil
+		c.currentRedirectTarget = ""
+		c.invalid.Store(true)
+	}
+	c.redirectMu.Unlock()
+	if failed != nil {
+		_ = failed.close()
+	}
 }
 
 func (c *Conn) start() error {
-	if c.connector.LeaderProvider().IsLeader() {
-		if c.grpcClientConn != nil {
-			c.grpcClientConn.Close()
+	return c.ensureRedirectSession()
+}
+
+func (c *Conn) ensureRedirectSession() error {
+	if !c.enableRedirect {
+		return nil
+	}
+	lp := c.connector.LeaderProvider()
+	if lp == nil || lp.IsLeader() {
+		c.redirectMu.Lock()
+		old := c.redirectSession
+		c.redirectSession = nil
+		c.currentRedirectTarget = ""
+		c.redirectMu.Unlock()
+		if old != nil {
+			_ = old.close()
 		}
 		return nil
 	}
-	target := c.connector.LeaderProvider().RedirectTarget()
+
+	target := lp.RedirectTarget()
 	lower := strings.ToLower(target)
 	// http(s) protocols are used for the HTTP leader proxy middleware
-	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
-		return nil
-	}
-	if target == c.currentRedirectTarget {
+	if target == "" || strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		c.redirectMu.Lock()
+		old := c.redirectSession
+		c.redirectSession = nil
+		c.currentRedirectTarget = ""
+		c.redirectMu.Unlock()
+		if old != nil {
+			_ = old.close()
+		}
 		return nil
 	}
 
+	c.redirectMu.Lock()
+	if c.redirectSession != nil && !c.redirectSession.broken.Load() && c.currentRedirectTarget == target {
+		c.redirectMu.Unlock()
+		return nil
+	}
+	old := c.redirectSession
+	c.redirectSession = nil
+	c.currentRedirectTarget = ""
+	c.redirectMu.Unlock()
+	if old != nil {
+		_ = old.close()
+	}
+
+	sess, err := newGrpcRedirectSession(target, c.connector.GrpcInsecure(), c.connector.GrpcToken())
+	if err != nil {
+		return err
+	}
+
+	c.redirectMu.Lock()
+	c.redirectSession = sess
 	c.currentRedirectTarget = target
-
-	if c.grpcClientConn != nil {
-		c.grpcClientConn.Close()
-	}
-	var err error
-	var dialOpts []grpc.DialOption
-
-	if c.connector.GrpcInsecure() {
-		dialOpts = append(dialOpts, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	} else {
-		dialOpts = append(dialOpts, grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{})))
-	}
-
-	if c.connector.GrpcToken() != "" {
-		dialOpts = append(dialOpts, grpc.WithPerRPCCredentials(grpcCredentials{token: c.connector.GrpcToken()}))
-	}
-	c.grpcClientConn, err = grpc.NewClient(target, dialOpts...)
-	if err != nil {
-		slog.Debug("connect to grpc", "target", target, "error", err)
-		return driver.ErrBadConn
-	}
-	client := sqlv1.NewDatabaseServiceClient(c.grpcClientConn)
-	stream, err := client.Query(context.Background())
-	if err != nil {
-		slog.Debug("query over grpc", "target", target, "error", err)
-		return driver.ErrBadConn
-	}
-
-	go func() {
-		sesisonTarget := target
-		for {
-			msg, err := stream.Recv()
-			if err == io.EOF {
-				if c.currentRedirectTarget == sesisonTarget {
-					c.invalid = true
-					c.currentRedirectTarget = ""
-				}
-				return // Stream closed
-			}
-			if err != nil {
-				if c.currentRedirectTarget == sesisonTarget {
-					c.invalid = true
-					c.currentRedirectTarget = ""
-				}
-				st, ok := status.FromError(err)
-				if ok && st.Code() != codes.Canceled {
-					slog.Debug("failed to receive message", "error", err)
-					go func() {
-						c.resCh <- &sqlv1.QueryResponse{
-							Error: err.Error(),
-						}
-					}()
-				}
-				return
-			}
-			c.resCh <- msg
-		}
-	}()
-
-	go func() {
-		sesisonTarget := target
-		for {
-			select {
-			case <-time.After(25 * time.Second):
-				err := stream.Send(&sqlv1.QueryRequest{
-					Type: sqlv1.QueryType_QUERY_TYPE_PING,
-				})
-				if err != nil {
-					c.currentRedirectTarget = ""
-					c.activeTransaction = false
-					slog.Debug("failed to send ping", "error", err)
-					if c.currentRedirectTarget == sesisonTarget {
-						c.invalid = true
-						c.currentRedirectTarget = ""
-					}
-					return
-				}
-				<-c.resCh // wait for pong
-			case req := <-c.reqCh:
-				err := stream.Send(req)
-				if err != nil {
-					c.currentRedirectTarget = ""
-					c.activeTransaction = false
-					slog.Debug("failed to send message", "error", err)
-					if c.currentRedirectTarget == sesisonTarget {
-						c.invalid = true
-						c.currentRedirectTarget = ""
-					}
-					return
-				}
-			}
-		}
-	}()
-
+	c.invalid.Store(false)
+	c.redirectMu.Unlock()
 	return nil
 }
 
@@ -1146,11 +1434,28 @@ func (r sqliteResult) RowsAffected() (int64, error) {
 }
 
 type grpcRows struct {
-	data  *sqlv1.Data
-	index int
+	columns     []string
+	data        *sqlv1.Data
+	index       int
+	conn        *Conn
+	session     *grpcRedirectSession
+	timeout     time.Duration
+	hasMore     bool
+	releaseOnce sync.Once
+}
+
+func (r *grpcRows) releaseStreamLock() {
+	r.releaseOnce.Do(func() {
+		if r.session != nil {
+			r.session.sendMu.Unlock()
+		}
+	})
 }
 
 func (r *grpcRows) Columns() []string {
+	if len(r.columns) > 0 {
+		return r.columns
+	}
 	if r.data == nil {
 		return []string{}
 	}
@@ -1158,18 +1463,57 @@ func (r *grpcRows) Columns() []string {
 }
 
 func (r *grpcRows) Close() error {
+	var drainErr error
+	for r.hasMore && r.session != nil {
+		res, err := r.session.nextChunk(r.timeout)
+		if err != nil {
+			drainErr = err
+			r.hasMore = false
+			if r.conn != nil {
+				r.conn.invalidateSession(r.session)
+			}
+			break
+		}
+		r.hasMore = res.HasMore && res.Error == ""
+	}
 	r.data = nil
-	return nil
+	r.releaseStreamLock()
+	return drainErr
 }
 
 func (r *grpcRows) Next(dest []driver.Value) error {
-	if r.data == nil || r.data.Rows == nil || r.index >= len(r.data.Rows) {
-		return io.EOF
+	for r.data == nil || r.index >= len(r.data.GetRows()) {
+		if !r.hasMore || r.session == nil {
+			r.releaseStreamLock()
+			return io.EOF
+		}
+		res, err := r.session.nextChunk(r.timeout)
+		if err != nil {
+			r.hasMore = false
+			if r.conn != nil {
+				r.conn.invalidateSession(r.session)
+			}
+			r.releaseStreamLock()
+			return err
+		}
+		if res.Error != "" {
+			r.hasMore = false
+			r.releaseStreamLock()
+			return errors.New(res.Error)
+		}
+		r.data = res.ResultSet
+		r.index = 0
+		r.hasMore = res.HasMore
+		if !r.hasMore {
+			r.releaseStreamLock()
+		}
 	}
 	row := r.data.Rows[r.index]
-	for i, val := range row.GetValues() {
-		dest[i] = haconnect.FromAnypb(val)
+
+	for i, tv := range row.GetValues() {
+		dest[i] = haconnect.FromTypedValue(tv)
 	}
+
 	r.index++
 	return nil
 }

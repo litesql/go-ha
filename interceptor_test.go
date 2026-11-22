@@ -1454,6 +1454,46 @@ func evalMemWhere(expr rqlitesql.Expr, tbl *memTable, row []any, args []driver.N
 				return false, err
 			}
 			return canonicalScalar(row[idx]) == canonicalScalar(rhs), nil
+		case rqlitesql.LT:
+			ident, ok := e.X.(*rqlitesql.Ident)
+			if !ok {
+				return false, fmt.Errorf("unsupported LT lhs %T", e.X)
+			}
+			idx := findColumnIndex(tbl.columns, ident.Name)
+			if idx < 0 {
+				return false, fmt.Errorf("no such column: %s", ident.Name)
+			}
+			rhs, err := evalMemExpr(e.Y, args, argPos)
+			if err != nil {
+				return false, err
+			}
+			return compareVersionValues(row[idx], rhs) < 0, nil
+		case rqlitesql.GT:
+			ident, ok := e.X.(*rqlitesql.Ident)
+			if !ok {
+				return false, fmt.Errorf("unsupported GT lhs %T", e.X)
+			}
+			idx := findColumnIndex(tbl.columns, ident.Name)
+			if idx < 0 {
+				return false, fmt.Errorf("no such column: %s", ident.Name)
+			}
+			rhs, err := evalMemExpr(e.Y, args, argPos)
+			if err != nil {
+				return false, err
+			}
+			return compareVersionValues(row[idx], rhs) > 0, nil
+		case rqlitesql.ISNOT:
+			ident, ok := e.X.(*rqlitesql.Ident)
+			if !ok {
+				return false, fmt.Errorf("unsupported ISNOT lhs %T", e.X)
+			}
+			idx := findColumnIndex(tbl.columns, ident.Name)
+			if idx < 0 {
+				return false, fmt.Errorf("no such column: %s", ident.Name)
+			}
+			if _, isNull := e.Y.(*rqlitesql.NullLit); isNull {
+				return row[idx] != nil, nil
+			}
 		case rqlitesql.IS:
 			ident, ok := e.X.(*rqlitesql.Ident)
 			if !ok {

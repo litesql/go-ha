@@ -2,8 +2,6 @@ syntax = "proto3";
 
 package sql.v1;
 
-import "google/protobuf/any.proto";
-
 option go_package = "github.com/litesql/go-ha/api/sql/v1;sqlv1";
 
 service DatabaseService {
@@ -12,7 +10,7 @@ service DatabaseService {
   rpc Download(DownloadRequest) returns (stream DownloadResponse) {}
   rpc LatestSnapshot(LatestSnapshotRequest) returns (stream LatestSnapshotResponse) {}
   rpc ReplicationIDs(ReplicationIDsRequest) returns (ReplicationIDsResponse) {}
-  rpc ChangeSet(stream ChangeSetRequest) returns (stream ChangeSetResponse) {}    
+  rpc ChangeSet(stream ChangeSetRequest) returns (stream ChangeSetResponse) {}
 }
 
 enum QueryType {
@@ -22,17 +20,40 @@ enum QueryType {
   QUERY_TYPE_PING = 3;
 }
 
+enum ValueType {
+  VALUE_TYPE_UNSPECIFIED = 0;
+  VALUE_TYPE_NULL = 1;
+  VALUE_TYPE_INT64 = 2;
+  VALUE_TYPE_UINT64 = 3;
+  VALUE_TYPE_DOUBLE = 4;
+  VALUE_TYPE_STRING = 5;
+  VALUE_TYPE_BYTES = 6;
+  VALUE_TYPE_BOOL = 7;
+  VALUE_TYPE_TIMESTAMP = 8;
+}
+
+message TypedValue {
+  ValueType type = 1;
+  int64 int64_val = 2;
+  uint64 uint64_val = 3;
+  double double_val = 4;
+  string string_val = 5;
+  bytes bytes_val = 6;
+  bool bool_val = 7;
+}
+
 message QueryRequest {
   QueryType type = 1;
   string sql = 2;
   repeated NamedValue params = 3;
-  string replication_id = 4;
+  string replication_id = 4;  
+  uint32 chunk_size = 5;
 }
 
 message NamedValue {
   string name = 1;
   int64 ordinal = 2;
-  google.protobuf.Any value = 3;
+  TypedValue value = 3;  
 }
 
 message QueryResponse {
@@ -41,6 +62,7 @@ message QueryResponse {
   int64 last_insert_id = 3;
   uint64 txseq = 4;
   string error = 5;
+  bool has_more = 6;
 }
 
 message Data {
@@ -49,7 +71,7 @@ message Data {
 }
 
 message Row {
-  repeated google.protobuf.Any values = 1;
+  repeated TypedValue values = 1;  
 }
 
 message DataSourceNamesRequest {}
@@ -70,7 +92,7 @@ message LatestSnapshotRequest {
   string replication_id = 1;
 }
 
-message LatestSnapshotResponse {  
+message LatestSnapshotResponse {
   bytes data = 1;
 }
 
@@ -108,7 +130,7 @@ message ChangeSetResponse {
 enum TransactionState {
   TRANSACTION_STATE_UNSPECIFIED = 0;
   TRANSACTION_STATE_PREPARED = 1;
-  TRANSACTION_STATE_COMMITTED = 2;  
+  TRANSACTION_STATE_COMMITTED = 2;
 }
 
 message Change {
@@ -119,9 +141,9 @@ message Change {
   string operation = 5;
   int64 old_rowid = 6;
   int64 new_rowid = 7;
-  repeated google.protobuf.Any old_values = 8;
-  repeated google.protobuf.Any new_values = 9;
+  repeated TypedValue old_values = 8;
+  repeated TypedValue new_values = 9;
   string command = 10;
-  repeated google.protobuf.Any args = 11;
-  int64 ts_ns = 12;
+  repeated TypedValue args = 11;
+  int64 ts_ns = 12;  
 }

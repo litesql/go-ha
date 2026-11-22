@@ -72,9 +72,10 @@ func (d *DynamicLeader) setTarget(newTarget string) {
 	d.mu.Unlock()
 
 	if oldTarget == "" && newTarget != "" {
-		go func() {
-			d.readyCh <- struct{}{}
-		}()
+		select {
+		case d.readyCh <- struct{}{}:
+		default:
+		}
 	}
 	if newTarget != oldTarget {
 		slog.Info("leader election has a new target", "old", oldTarget, "new", newTarget, "leader", d.node.Leader())

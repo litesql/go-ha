@@ -135,6 +135,15 @@ func WithStreamMaxAge(maxAge time.Duration) Option {
 	}
 }
 
+// WithMetadataRetention configures automatic retention and background compaction
+// for internal HA metadata tables (such as ha_lww_versions tombstones and
+// COMMITTED rows in ha_2pc_transactions).
+func WithMetadataRetention(ttl time.Duration) Option {
+	return func(c *Connector) {
+		c.metadataRetention = ttl
+	}
+}
+
 func WithReplicas(replicas int) Option {
 	return func(c *Connector) {
 		c.replicas = replicas
@@ -339,6 +348,12 @@ func NameToOptions(name string, baseDriver string) (string, []Option, error) {
 				return "", nil, fmt.Errorf("invalid streamMaxAge: %w", err)
 			}
 			opts = append(opts, WithStreamMaxAge(maxAge))
+		case "metadataRetention":
+			retention, err := time.ParseDuration(value)
+			if err != nil {
+				return "", nil, fmt.Errorf("invalid metadataRetention: %w", err)
+			}
+			opts = append(opts, WithMetadataRetention(retention))
 		case "snapshotInterval":
 			interval, err := time.ParseDuration(value)
 			if err != nil {

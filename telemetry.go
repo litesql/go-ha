@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"io"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -359,6 +360,20 @@ func (p *telemetryPublisher) SequenceRange() (uint64, uint64) {
 func (p *telemetryPublisher) BindLocalDB(db *sql.DB) error {
 	if binder, ok := p.publisher.(interface{ BindLocalDB(*sql.DB) error }); ok {
 		return binder.BindLocalDB(db)
+	}
+	return nil
+}
+
+func (p *telemetryPublisher) SeqNotifyCh() <-chan struct{} {
+	if sn, ok := p.publisher.(SequenceNotifier); ok {
+		return sn.SeqNotifyCh()
+	}
+	return nil
+}
+
+func (p *telemetryPublisher) Close() error {
+	if closer, ok := p.publisher.(io.Closer); ok {
+		return closer.Close()
 	}
 	return nil
 }

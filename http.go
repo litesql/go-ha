@@ -1,12 +1,12 @@
 package ha
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
@@ -19,6 +19,64 @@ const (
 	forwardedHeader = "X-Ha-Forwarded"
 )
 
+var proxyHTTPClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		MaxIdleConns:          128,
+		MaxIdleConnsPerHost:   32,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	},
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
+var hopByHopHeaders = map[string]struct{}{
+	"Connection":          {},
+	"Proxy-Connection":    {},
+	"Keep-Alive":          {},
+	"Proxy-Authenticate":  {},
+	"Proxy-Authorization": {},
+	"Te":                  {},
+	"Trailer":             {},
+	"Transfer-Encoding":   {},
+	"Upgrade":             {},
+}
+
+func isHopByHopHeader(k string) bool {
+	_, ok := hopByHopHeaders[http.CanonicalHeaderKey(k)]
+	return ok
+}
+
+func copyProxyHeaders(dst, src http.Header) {
+	connectionTokens := make(map[string]struct{})
+	for _, v := range src.Values("Connection") {
+		for _, tok := range strings.Split(v, ",") {
+			if trimmed := strings.TrimSpace(tok); trimmed != "" {
+				connectionTokens[http.CanonicalHeaderKey(trimmed)] = struct{}{}
+			}
+		}
+	}
+	for k, v := range src {
+		canon := http.CanonicalHeaderKey(k)
+		if isHopByHopHeader(canon) {
+			continue
+		}
+		if _, listed := connectionTokens[canon]; listed {
+			continue
+		}
+		for i, value := range v {
+			if i == 0 {
+				dst.Set(k, value)
+				continue
+			}
+			dst.Add(k, value)
+		}
+	}
+}
+
 func (c *Connector) ForwardToLeader(timeout time.Duration, methods ...string) func(http.Handler) http.Handler {
 	return func(h http.Handler) http.Handler {
 		return http.HandlerFunc(c.ForwardToLeaderFunc(h.ServeHTTP, timeout, methods...))
@@ -27,7 +85,6 @@ func (c *Connector) ForwardToLeader(timeout time.Duration, methods ...string) fu
 
 func (c *Connector) ForwardToLeaderFunc(h http.HandlerFunc, timeout time.Duration, methods ...string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-
 		if !slices.Contains(methods, r.Method) {
 			h(w, r)
 			return
@@ -35,7 +92,7 @@ func (c *Connector) ForwardToLeaderFunc(h http.HandlerFunc, timeout time.Duratio
 
 		isLeader := c.leaderProvider != nil && c.leaderProvider.IsLeader()
 		if isLeader {
-			h(c.ResponseWriter(w), r)
+			h(c.responseWriterForRequest(w, r), r)
 			return
 		}
 
@@ -66,24 +123,28 @@ func (c *Connector) ForwardToLeaderFunc(h http.HandlerFunc, timeout time.Duratio
 		}
 		defer cancel()
 		defer resp.Body.Close()
-		for k, v := range resp.Header {
-			for i, value := range v {
-				if i == 0 {
-					w.Header().Set(k, value)
-					continue
-				}
-				w.Header().Add(k, value)
-			}
-		}
+		copyProxyHeaders(w.Header(), resp.Header)
 		w.WriteHeader(resp.StatusCode)
-		io.Copy(w, resp.Body)
+		_, _ = io.Copy(w, resp.Body)
 	}
 }
 
 func (c *Connector) ResponseWriter(w http.ResponseWriter) http.ResponseWriter {
 	return &responseWriter{
 		ResponseWriter: w,
-		pub:            c.publisher,
+		pub:            c.Publisher(),
+	}
+}
+
+func (c *Connector) responseWriterForRequest(w http.ResponseWriter, r *http.Request) http.ResponseWriter {
+	secure := false
+	if r != nil {
+		secure = r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	}
+	return &responseWriter{
+		ResponseWriter: w,
+		pub:            c.Publisher(),
+		secure:         secure,
 	}
 }
 
@@ -93,9 +154,25 @@ func (c *Connector) ConsistentReader(timeout time.Duration, methods ...string) f
 	}
 }
 
+func (c *Connector) seqWaitChannels() (subCh <-chan struct{}, pubCh <-chan struct{}, eventDriven bool) {
+	if sn, ok := c.subscriber.(SequenceNotifier); ok {
+		subCh = sn.SeqNotifyCh()
+	}
+	pub := c.Publisher()
+	if pub == nil {
+		return subCh, nil, subCh != nil
+	}
+	if sn, ok := pub.(SequenceNotifier); ok {
+		pubCh = sn.SeqNotifyCh()
+	}
+	// Only skip polling when all active sequence sources support event notifications.
+	_, pubIsNoop := pub.(*NoopPublisher)
+	eventDriven = subCh != nil && (pubCh != nil || pubIsNoop)
+	return subCh, pubCh, eventDriven
+}
+
 func (c *Connector) ConsistentReaderFunc(h http.HandlerFunc, timeout time.Duration, methods ...string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-
 		if !slices.Contains(methods, r.Method) {
 			h(w, r)
 			return
@@ -121,9 +198,6 @@ func (c *Connector) ConsistentReaderFunc(h http.HandlerFunc, timeout time.Durati
 			return
 		}
 
-		ticker := time.NewTicker(time.Millisecond)
-		defer ticker.Stop()
-
 		var (
 			ctx    context.Context
 			cancel context.CancelFunc
@@ -135,8 +209,29 @@ func (c *Connector) ConsistentReaderFunc(h http.HandlerFunc, timeout time.Durati
 			cancel()
 		}
 		defer cancel()
+
+		var fallbackTicker *time.Ticker
+		defer func() {
+			if fallbackTicker != nil {
+				fallbackTicker.Stop()
+			}
+		}()
+
 	LOOP:
 		for {
+			if c.ContiguousSeq() >= txSeq {
+				break LOOP
+			}
+
+			subCh, pubCh, eventDriven := c.seqWaitChannels()
+			var tickCh <-chan time.Time
+			if !eventDriven {
+				if fallbackTicker == nil {
+					fallbackTicker = time.NewTicker(time.Millisecond)
+				}
+				tickCh = fallbackTicker.C
+			}
+			// Re-check after obtaining notification channels to avoid lost wakeups.
 			if c.ContiguousSeq() >= txSeq {
 				break LOOP
 			}
@@ -180,19 +275,13 @@ func (c *Connector) ConsistentReaderFunc(h http.HandlerFunc, timeout time.Durati
 				}
 				defer forwardCancel()
 				defer resp.Body.Close()
-				for k, v := range resp.Header {
-					for i, value := range v {
-						if i == 0 {
-							w.Header().Set(k, value)
-							continue
-						}
-						w.Header().Add(k, value)
-					}
-				}
+				copyProxyHeaders(w.Header(), resp.Header)
 				w.WriteHeader(resp.StatusCode)
-				io.Copy(w, resp.Body)
+				_, _ = io.Copy(w, resp.Body)
 				return
-			case <-ticker.C:
+			case <-subCh:
+			case <-pubCh:
+			case <-tickCh:
 			}
 		}
 		h(w, r)
@@ -205,14 +294,6 @@ func forwardTo(addr string, req *http.Request, timeout time.Duration) (*http.Res
 		newURL += "?" + req.URL.RawQuery
 	}
 
-	var buf bytes.Buffer
-	if req.Body != nil {
-		defer req.Body.Close()
-		_, err := io.Copy(&buf, req.Body)
-		if err != nil {
-			return nil, nil, err
-		}
-	}
 	var (
 		ctx                       = req.Context()
 		cancel context.CancelFunc = func() {}
@@ -220,22 +301,36 @@ func forwardTo(addr string, req *http.Request, timeout time.Duration) (*http.Res
 	if timeout > 0 {
 		ctx, cancel = context.WithTimeout(req.Context(), timeout)
 	}
-	newReq, err := http.NewRequestWithContext(ctx, req.Method, newURL, &buf)
+
+	// Stream the request body directly instead of buffering unbounded payloads in memory.
+	var body io.Reader
+	if req.Body != nil && req.Body != http.NoBody {
+		body = req.Body
+	}
+	newReq, err := http.NewRequestWithContext(ctx, req.Method, newURL, body)
 	if err != nil {
 		cancel()
 		return nil, nil, err
 	}
-	for k, v := range req.Header {
-		for i, value := range v {
-			if i == 0 {
-				newReq.Header.Set(k, value)
-				continue
-			}
-			newReq.Header.Add(k, value)
+	newReq.ContentLength = req.ContentLength
+	copyProxyHeaders(newReq.Header, req.Header)
+	if clientIP, _, splitErr := net.SplitHostPort(req.RemoteAddr); splitErr == nil && clientIP != "" {
+		if prior := newReq.Header.Get("X-Forwarded-For"); prior != "" {
+			newReq.Header.Set("X-Forwarded-For", prior+", "+clientIP)
+		} else {
+			newReq.Header.Set("X-Forwarded-For", clientIP)
+		}
+	}
+	if newReq.Header.Get("X-Forwarded-Proto") == "" {
+		if req.TLS != nil {
+			newReq.Header.Set("X-Forwarded-Proto", "https")
+		} else {
+			newReq.Header.Set("X-Forwarded-Proto", "http")
 		}
 	}
 	newReq.Header.Set(forwardedHeader, "true")
-	resp, err := http.DefaultClient.Do(newReq)
+
+	resp, err := proxyHTTPClient.Do(newReq)
 	if err != nil {
 		cancel()
 		return nil, nil, err
@@ -248,6 +343,7 @@ type responseWriter struct {
 	pub        Publisher
 	statusCode int
 	written    bool
+	secure     bool
 }
 
 func (rw *responseWriter) Write(b []byte) (int, error) {
@@ -271,6 +367,16 @@ func (rw *responseWriter) WriteHeader(statusCode int) {
 	rw.ResponseWriter.WriteHeader(statusCode)
 }
 
+func (rw *responseWriter) Flush() {
+	if flusher, ok := rw.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func (rw *responseWriter) Unwrap() http.ResponseWriter {
+	return rw.ResponseWriter
+}
+
 func (rw *responseWriter) setTxCookie() {
 	if rw.pub == nil {
 		return
@@ -281,5 +387,7 @@ func (rw *responseWriter) setTxCookie() {
 		Path:     "/",
 		Expires:  time.Now().Add(5 * time.Minute),
 		HttpOnly: true,
+		Secure:   rw.secure,
+		SameSite: http.SameSiteLaxMode,
 	})
 }

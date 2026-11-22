@@ -13,7 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"connectrpc.com/connect"
+	"connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connecthttp"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
@@ -46,7 +47,13 @@ type TxSeqTracker interface {
 type TxSeqTrackerProvider func() TxSeqTracker
 
 func Shutdown() {
+	muConnectors.RLock()
+	list := make([]*Connector, 0, len(connectors))
 	for _, connector := range connectors {
+		list = append(list, connector)
+	}
+	muConnectors.RUnlock()
+	for _, connector := range list {
 		connector.Close()
 	}
 }
@@ -59,11 +66,22 @@ const (
 	Full  RowIdentify = "full"
 )
 
+func normalizeConnectorKey(dsn string) string {
+	key, _, err := NameToOptions(dsn, "")
+	if err != nil || key == "" {
+		return dsn
+	}
+	return key
+}
+
 func LookupConnector(dsn string) (*Connector, bool) {
-	key, _, _ := NameToOptions(dsn, "")
+	key := normalizeConnectorKey(dsn)
 	muConnectors.RLock()
 	defer muConnectors.RUnlock()
-	conn, ok := connectors[key]
+	if conn, ok := connectors[key]; ok {
+		return conn, true
+	}
+	conn, ok := connectors[dsn]
 	return conn, ok
 }
 
@@ -81,10 +99,19 @@ func ListDSN() []string {
 func LookupConnectorByReplicationID(id string) (*Connector, bool) {
 	muConnectors.RLock()
 	defer muConnectors.RUnlock()
+	var fallback *Connector
 	for _, conn := range connectors {
 		if conn.replicationID == id {
-			return conn, true
+			if conn.leaderProvider != nil && conn.leaderProvider.IsLeader() {
+				return conn, true
+			}
+			if fallback == nil {
+				fallback = conn
+			}
 		}
+	}
+	if fallback != nil {
+		return fallback, true
 	}
 	return nil, false
 }
@@ -110,8 +137,8 @@ func ListReplicationIDs() []string {
 
 var ErrSnapshotterNotConfigured = errors.New("snapshotter not configured")
 
-func ConnectHandler(opts ...connect.HandlerOption) (path string, handler http.Handler) {
-	return sqlv1connect.NewDatabaseServiceHandler(&haconnect.Service{
+func newDatabaseService() *haconnect.Service {
+	return &haconnect.Service{
 		DBProvider: func(id string) (haconnect.HADB, bool) {
 			connector, ok := LookupConnectorByReplicationID(id)
 			if !ok {
@@ -139,7 +166,25 @@ func ConnectHandler(opts ...connect.HandlerOption) (path string, handler http.Ha
 			cs.SetConnProvider(connector.connHooksProvider)
 			return cs, nil
 		},
-	}, opts...)
+	}
+}
+
+func NewConnectServer(interceptors ...connect.ServerInterceptor) *connect.Server {
+	srv := connect.NewServer(interceptors...)
+	sqlv1connect.RegisterDatabaseServiceHandler(srv, newDatabaseService())
+	return srv
+}
+
+func MountConnect(mux connecthttp.ServeMux, interceptors []connect.ServerInterceptor, opts ...connecthttp.Option) {
+	defaultOpts := []connecthttp.Option{connecthttp.WithReadMaxBytes(0)}
+	defaultOpts = append(defaultOpts, opts...)
+	connecthttp.Mount(mux, NewConnectServer(interceptors...), defaultOpts...)
+}
+
+func ConnectHandler(interceptors ...connect.ServerInterceptor) (path string, handler http.Handler) {
+	mux := http.NewServeMux()
+	MountConnect(mux, interceptors)
+	return "/" + sqlv1connect.DatabaseServiceName + "/", mux
 }
 
 type ctxKey int

@@ -76,6 +76,7 @@ func runEmbeddedNATSServer(cfg EmbeddedNatsConfig, natsOpts ...nats.Option) (*na
 		if tcpAddr, ok := addr.(*net.TCPAddr); ok {
 			if opts.Port == tcpAddr.Port {
 				slog.Warn("reusing existed NATS server", "port", tcpAddr.Port)
+				ncs.count++
 				return ncs, nil
 			}
 		}
@@ -100,12 +101,15 @@ func runEmbeddedNATSServer(cfg EmbeddedNatsConfig, natsOpts ...nats.Option) (*na
 	slog.Info("starting HA embedded NATS server", "port", opts.Port, "store_dir", ns.StoreDir())
 
 	if !ns.ReadyForConnections(5 * time.Second) {
+		ns.Shutdown()
 		return nil, fmt.Errorf("embedded NATS is not ready for connections")
 	}
 
 	if ns.ClusterName() != "" {
 		// wait for the leader
-		waitForLeader(ns, opts.Cluster.PoolSize)
+		if err := waitForLeader(ns, opts.Cluster.PoolSize, 30*time.Second); err != nil {
+			slog.Warn("embedded NATS cluster leader wait timed out; continuing startup", "error", err)
+		}
 	}
 
 	slog.Debug("embedded NATS server is ready", "cluster", ns.ClusterName(), "jetstream", ns.JetStreamEnabled())
@@ -129,25 +133,29 @@ func runEmbeddedNATSServer(cfg EmbeddedNatsConfig, natsOpts ...nats.Option) (*na
 	}, nil
 }
 
-func waitForLeader(ns *server.Server, size int) {
+func waitForLeader(ns *server.Server, size int, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
 	for {
 		raftz := ns.Raftz(&server.RaftzOptions{})
 		if raftz != nil {
 			for _, raftGroup := range *raftz {
 				for _, raft := range raftGroup {
 					if raft.Leader != "" {
-						return
+						return nil
 					}
 				}
 			}
 		}
+		if timeout > 0 && time.Now().After(deadline) {
+			return fmt.Errorf("timed out after %v waiting for NATS JetStream cluster leader", timeout)
+		}
 		slog.Debug("waiting for the cluster leader", "peers", len(ns.JetStreamClusterPeers()), "size", size)
-		time.Sleep(500 * time.Millisecond)
+		time.Sleep(250 * time.Millisecond)
 	}
 }
 
 func isBcryptHash(s string) bool {
-	return len(s) == 60 && strings.HasPrefix(s, "$2a$") || strings.HasPrefix(s, "$2b$") || strings.HasPrefix(s, "$2y$")
+	return len(s) == 60 && (strings.HasPrefix(s, "$2a$") || strings.HasPrefix(s, "$2b$") || strings.HasPrefix(s, "$2y$"))
 }
 
 func inProcesAuthOption(ns *server.Server, opts *server.Options, cfg EmbeddedNatsConfig) nats.Option {

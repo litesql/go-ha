@@ -12,6 +12,8 @@ import (
 	"time"
 
 	rqlitesql "github.com/rqlite/sql"
+
+	haconnect "github.com/litesql/go-ha/connect"
 )
 
 // DefaultLWWTableName is the default local metadata table used by
@@ -30,6 +32,25 @@ type selfChangeSetRecorder interface {
 	recordSelfChangeSet(ctx context.Context, cs *ChangeSet, conn *sql.Conn) error
 }
 
+type inTxAfterApply interface {
+	afterApplyInTx(ctx context.Context, cs *ChangeSet, tx *sql.Tx) error
+}
+
+var (
+	customInternalTablesMu sync.RWMutex
+	customInternalTables   = make(map[string]struct{})
+)
+
+func registerInternalTable(name string) {
+	trimmed := strings.ToLower(strings.TrimSpace(name))
+	if trimmed == "" {
+		return
+	}
+	customInternalTablesMu.Lock()
+	customInternalTables[trimmed] = struct{}{}
+	customInternalTablesMu.Unlock()
+}
+
 func notifyLocalChangeSet(interceptor ChangeSetInterceptor, cs *ChangeSet) {
 	if interceptor == nil || cs == nil || len(cs.Changes) == 0 {
 		return
@@ -40,10 +61,17 @@ func notifyLocalChangeSet(interceptor ChangeSetInterceptor, cs *ChangeSet) {
 }
 
 func isInternalTable(table string) bool {
-	return strings.EqualFold(table, controlTableName) ||
+	if strings.EqualFold(table, controlTableName) ||
 		strings.EqualFold(table, DefaultLWWTableName) ||
 		strings.EqualFold(table, OutboxTable) ||
-		strings.EqualFold(table, TwoPhaseCommitDecisionTable)
+		strings.EqualFold(table, TwoPhaseCommitDecisionTable) ||
+		strings.EqualFold(table, haconnect.TwoPhaseCommitTransactionTable) {
+		return true
+	}
+	customInternalTablesMu.RLock()
+	_, ok := customInternalTables[strings.ToLower(strings.TrimSpace(table))]
+	customInternalTablesMu.RUnlock()
+	return ok
 }
 
 // NoopInterceptor is a no-op ChangeSetInterceptor that allows all changesets.
@@ -148,6 +176,23 @@ func (c *CompositeInterceptor) recordSelfChangeSet(ctx context.Context, cs *Chan
 		}
 	}
 	return joined
+}
+
+func (c *CompositeInterceptor) afterApplyInTx(ctx context.Context, cs *ChangeSet, tx *sql.Tx) error {
+	c.mu.Lock()
+	count, ok := c.executed[cs]
+	c.mu.Unlock()
+	if !ok {
+		count = len(c.interceptors)
+	}
+	for idx := 0; idx < count; idx++ {
+		if txHook, ok := c.interceptors[idx].(inTxAfterApply); ok {
+			if err := txHook.afterApplyInTx(ctx, cs, tx); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (c *CompositeInterceptor) recordExecuted(cs *ChangeSet, count int) {
@@ -292,6 +337,16 @@ func WithLWWTableName(name string) LWWOption {
 	return func(i *LastWriterWinsInterceptor) {
 		if strings.TrimSpace(name) != "" {
 			i.tableName = strings.TrimSpace(name)
+			registerInternalTable(i.tableName)
+		}
+	}
+}
+
+// WithLWWRetentionTTL configures automatic pruning of LWW version/tombstone entries older than ttl.
+func WithLWWRetentionTTL(ttl time.Duration) LWWOption {
+	return func(i *LastWriterWinsInterceptor) {
+		if ttl > 0 {
+			i.retentionTTL = ttl
 		}
 	}
 }
@@ -366,10 +421,12 @@ type LastWriterWinsInterceptor struct {
 	ignoreTables map[string]struct{}
 	atomicTx     bool
 	onConflict   LWWConflictHandler
+	retentionTTL time.Duration
 
 	mu           sync.Mutex
 	pendingLocal map[lwwRowID]lwwVersion
 	staged       map[*ChangeSet][]lwwRecord
+	lastPrunedAt time.Time
 }
 
 // NewLastWriterWinsInterceptor creates a new LastWriterWinsInterceptor with the given options.
@@ -514,18 +571,72 @@ func (i *LastWriterWinsInterceptor) BeforeApply(cs *ChangeSet, conn *sql.Conn) (
 	return false, nil
 }
 
+func (i *LastWriterWinsInterceptor) afterApplyInTx(ctx context.Context, cs *ChangeSet, tx *sql.Tx) error {
+	if tx == nil {
+		return nil
+	}
+	records := i.popStaged(cs)
+	if len(records) == 0 {
+		return nil
+	}
+	ctx = ContextLocalDB(ctx, true)
+	if err := i.upsertRecordsBatch(ctx, tx, records); err != nil {
+		return err
+	}
+	i.maybePruneInTx(ctx, tx)
+	return nil
+}
+
 func (i *LastWriterWinsInterceptor) AfterApply(cs *ChangeSet, conn *sql.Conn, applyErr error) error {
 	records := i.popStaged(cs)
 	if applyErr != nil || len(records) == 0 || conn == nil {
 		return nil
 	}
 	ctx := ContextLocalDB(context.Background(), true)
-	for _, rec := range records {
-		if err := i.upsertRecord(ctx, conn, rec); err != nil {
-			return err
-		}
+	if err := i.upsertRecordsBatch(ctx, conn, records); err != nil {
+		return err
 	}
 	return nil
+}
+
+// PruneBefore deletes LWW version/tombstone records strictly older than cutoff.
+func (i *LastWriterWinsInterceptor) PruneBefore(ctx context.Context, db *sql.DB, cutoff time.Time) (int64, error) {
+	if db == nil {
+		return 0, errors.New("database is nil")
+	}
+	ctx = ContextLocalDB(ctx, true)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	if err := i.ensureTable(ctx, conn); err != nil {
+		return 0, err
+	}
+	query := fmt.Sprintf(`DELETE FROM %s WHERE ts_ns < ?`, quoteSQLiteIdent(i.tableName))
+	res, err := conn.ExecContext(ctx, query, cutoff.UnixNano())
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func (i *LastWriterWinsInterceptor) maybePruneInTx(ctx context.Context, tx *sql.Tx) {
+	if i.retentionTTL <= 0 {
+		return
+	}
+	now := time.Now()
+	i.mu.Lock()
+	if !i.lastPrunedAt.IsZero() && now.Sub(i.lastPrunedAt) < min(i.retentionTTL/2, time.Minute) {
+		i.mu.Unlock()
+		return
+	}
+	i.lastPrunedAt = now
+	i.mu.Unlock()
+
+	cutoff := now.Add(-i.retentionTTL).UnixNano()
+	query := fmt.Sprintf(`DELETE FROM %s WHERE ts_ns < ?`, quoteSQLiteIdent(i.tableName))
+	_, _ = tx.ExecContext(ctx, query, cutoff)
 }
 
 func (i *LastWriterWinsInterceptor) wins(incoming, local lwwVersion) bool {
@@ -654,13 +765,56 @@ func (i *LastWriterWinsInterceptor) upsertIfNewer(ctx context.Context, conn *sql
 	return i.upsertRecord(ctx, conn, rec)
 }
 
-func (i *LastWriterWinsInterceptor) upsertRecord(ctx context.Context, conn *sql.Conn, rec lwwRecord) error {
+type lwwExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func (i *LastWriterWinsInterceptor) upsertRecord(ctx context.Context, execer lwwExecer, rec lwwRecord) error {
 	query := fmt.Sprintf(
 		`REPLACE INTO %s (db_name, table_name, row_key, ts_ns, node) VALUES (?, ?, ?, ?, ?)`,
 		quoteSQLiteIdent(i.tableName),
 	)
-	_, err := conn.ExecContext(ctx, query, rec.id.db, rec.id.table, rec.id.key, rec.ver.tsNs, rec.ver.node)
+	_, err := execer.ExecContext(ctx, query, rec.id.db, rec.id.table, rec.id.key, rec.ver.tsNs, rec.ver.node)
 	return err
+}
+
+func (i *LastWriterWinsInterceptor) upsertRecordsBatch(ctx context.Context, execer lwwExecer, records []lwwRecord) error {
+	if len(records) == 0 {
+		return nil
+	}
+	// Deduplicate same rowID within batch keeping the last (newest) staged version
+	dedup := make([]lwwRecord, 0, len(records))
+	pos := make(map[lwwRowID]int, len(records))
+	for _, rec := range records {
+		if idx, ok := pos[rec.id]; ok {
+			dedup[idx] = rec
+		} else {
+			pos[rec.id] = len(dedup)
+			dedup = append(dedup, rec)
+		}
+	}
+
+	const batchSize = 100
+	quotedTable := quoteSQLiteIdent(i.tableName)
+	for start := 0; start < len(dedup); start += batchSize {
+		chunk := dedup[start:min(start+batchSize, len(dedup))]
+		var b strings.Builder
+		b.WriteString("REPLACE INTO ")
+		b.WriteString(quotedTable)
+		b.WriteString(" (db_name, table_name, row_key, ts_ns, node) VALUES ")
+		args := make([]any, 0, len(chunk)*5)
+		for idx, rec := range chunk {
+			if idx > 0 {
+				b.WriteString(", ")
+			}
+			b.WriteString("(?, ?, ?, ?, ?)")
+			args = append(args, rec.id.db, rec.id.table, rec.id.key, rec.ver.tsNs, rec.ver.node)
+		}
+		if _, err := execer.ExecContext(ctx, b.String(), args...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (i *LastWriterWinsInterceptor) clearStaged(cs *ChangeSet) {

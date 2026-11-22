@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	sqlv1 "github.com/litesql/go-ha/api/sql/v1"
 	haconnect "github.com/litesql/go-ha/connect"
@@ -106,7 +107,12 @@ func getTableSchema(c *Conn, replicationID string, database string, table string
 	tableSchemaCacheMu.RUnlock()
 
 	var schema tableSchema
-	query := fmt.Sprintf("SELECT name, type, pk FROM %s.PRAGMA_TABLE_INFO('%s') ORDER BY cid", database, table)
+	escapedTable := strings.ReplaceAll(table, "'", "''")
+	dbPrefix := ""
+	if strings.TrimSpace(database) != "" {
+		dbPrefix = formatSQLiteIdent(database) + "."
+	}
+	query := fmt.Sprintf("SELECT name, type, pk FROM %sPRAGMA_TABLE_INFO('%s') ORDER BY cid", dbPrefix, escapedTable)
 	rows, err := c.baseQueryContext(context.Background(), query, nil)
 	if err != nil {
 		return nil, err
@@ -165,7 +171,7 @@ func (c *Conn) enableCDCHooks() {
 			change.Columns = schema.columns
 			change.PKColumns = schema.pkColumns
 			for i, t := range schema.types {
-				if t != "BLOB" {
+				if !isBlobColumnType(t) {
 					if i < len(change.OldValues) && change.OldValues[i] != nil {
 						change.OldValues[i] = convert(change.OldValues[i])
 					}
@@ -251,10 +257,17 @@ func publishChangeSetCDC(connector *Connector, cs *ChangeSet) {
 	}
 }
 
+func isBlobColumnType(colType string) bool {
+	return strings.Contains(strings.ToUpper(colType), "BLOB")
+}
+
 func convert(src any) any {
 	switch v := src.(type) {
 	case []byte:
-		return string(v)
+		if utf8.Valid(v) {
+			return string(v)
+		}
+		return v
 	default:
 		return src
 	}

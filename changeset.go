@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -123,7 +124,10 @@ func (cs *ChangeSet) Prepare(ctx context.Context, db *sql.DB) (conn *haconnect.C
 		return
 	}
 	if cs.TransactionID != "" {
-		_, err = tx.ExecContext(ctx, `INSERT INTO `+haconnect.TwoPhaseCommitTransactionTable+`(transaction_id, state) VALUES (?, 'PREPARED')`, cs.TransactionID)
+		_, err = tx.ExecContext(ctx, `INSERT INTO `+haconnect.TwoPhaseCommitTransactionTable+`(transaction_id, state, updated_at) VALUES (?, 'PREPARED', ?)`, cs.TransactionID, time.Now().UnixNano())
+		if err != nil && strings.Contains(strings.ToLower(err.Error()), "no such column") {
+			_, err = tx.ExecContext(ctx, `INSERT INTO `+haconnect.TwoPhaseCommitTransactionTable+`(transaction_id, state) VALUES (?, 'PREPARED')`, cs.TransactionID)
+		}
 		if err != nil {
 			err = errors.Join(err, tx.Rollback())
 			tx = nil
@@ -168,6 +172,14 @@ func (cs *ChangeSet) Prepare(ctx context.Context, db *sql.DB) (conn *haconnect.C
 					return
 				}
 			}
+		}
+	}
+
+	if txHook, ok := cs.interceptor.(inTxAfterApply); ok {
+		if err = txHook.afterApplyInTx(ctx, cs, tx); err != nil {
+			err = errors.Join(err, tx.Rollback())
+			tx = nil
+			return
 		}
 	}
 
@@ -335,38 +347,43 @@ func (fullIdentifyStrategy) String() string {
 func (fullIdentifyStrategy) ToSQL(change Change) (string, []any) {
 	var sql string
 	var args []any
+	target := formatSQLiteQualifiedTable(change.Database, change.Table)
 	switch change.Operation {
 	case "INSERT":
-		sql = fmt.Sprintf("REPLACE INTO %s.%s (%s) VALUES (%s)", change.Database, change.Table, strings.Join(change.Columns, ", "), placeholders(len(change.NewValues)))
-		args = change.NewValues
+		sql = fmt.Sprintf("REPLACE INTO %s (%s) VALUES (%s)", target, formatSQLiteColumnList(change.Columns), placeholders(len(change.NewValues)))
+		args = slices.Clone(change.NewValues)
 	case "UPDATE":
 		setClause := make([]string, len(change.Columns))
 		whereClause := make([]string, len(change.Columns))
+		args = make([]any, 0, len(change.NewValues)+len(change.OldValues))
 		args = append(args, change.NewValues...)
 		for i, col := range change.Columns {
-			setClause[i] = fmt.Sprintf("%s = ?", col)
-			if change.OldValues[i] == nil {
-				whereClause[i] = fmt.Sprintf("%s IS NULL", col)
-			} else {
-				whereClause[i] = fmt.Sprintf("%s = ?", col)
+			qCol := formatSQLiteIdent(col)
+			setClause[i] = fmt.Sprintf("%s = ?", qCol)
+			if i < len(change.OldValues) && change.OldValues[i] != nil {
+				whereClause[i] = fmt.Sprintf("%s = ?", qCol)
 				args = append(args, change.OldValues[i])
+			} else {
+				whereClause[i] = fmt.Sprintf("%s IS NULL", qCol)
 			}
 		}
-		sql = fmt.Sprintf("UPDATE %s.%s SET %s WHERE %s", change.Database, change.Table, strings.Join(setClause, ", "), strings.Join(whereClause, " AND "))
+		sql = fmt.Sprintf("UPDATE %s SET %s WHERE %s", target, strings.Join(setClause, ", "), strings.Join(whereClause, " AND "))
 	case "DELETE":
 		whereClause := make([]string, len(change.Columns))
+		args = make([]any, 0, len(change.OldValues))
 		for i, col := range change.Columns {
-			if change.OldValues[i] == nil {
-				whereClause[i] = fmt.Sprintf("%s IS NULL", col)
-			} else {
-				whereClause[i] = fmt.Sprintf("%s = ?", col)
+			qCol := formatSQLiteIdent(col)
+			if i < len(change.OldValues) && change.OldValues[i] != nil {
+				whereClause[i] = fmt.Sprintf("%s = ?", qCol)
 				args = append(args, change.OldValues[i])
+			} else {
+				whereClause[i] = fmt.Sprintf("%s IS NULL", qCol)
 			}
 		}
-		sql = fmt.Sprintf("DELETE FROM %s.%s WHERE %s", change.Database, change.Table, strings.Join(whereClause, " AND "))
+		sql = fmt.Sprintf("DELETE FROM %s WHERE %s", target, strings.Join(whereClause, " AND "))
 	case "SQL":
 		sql = change.Command
-		args = change.Args
+		args = slices.Clone(change.Args)
 	}
 	return sql, args
 }
@@ -380,33 +397,57 @@ func (pkIdentifyStrategy) String() string {
 func (pkIdentifyStrategy) ToSQL(change Change) (string, []any) {
 	var sql string
 	var args []any
+	target := formatSQLiteQualifiedTable(change.Database, change.Table)
 	switch change.Operation {
 	case "INSERT":
-		sql = fmt.Sprintf("REPLACE INTO %s.%s (%s) VALUES (%s)", change.Database, change.Table, strings.Join(change.Columns, ", "), placeholders(len(change.NewValues)))
-		args = change.NewValues
+		sql = fmt.Sprintf("REPLACE INTO %s (%s) VALUES (%s)", target, formatSQLiteColumnList(change.Columns), placeholders(len(change.NewValues)))
+		args = slices.Clone(change.NewValues)
 	case "UPDATE":
 		setClause := make([]string, len(change.Columns))
 		for i, col := range change.Columns {
-			setClause[i] = fmt.Sprintf("%s = ?", col)
+			setClause[i] = fmt.Sprintf("%s = ?", formatSQLiteIdent(col))
 		}
 		pkColumns := change.PKColumnsNames()
+		pkOldVals := change.PKOldValues()
 		whereClause := make([]string, len(pkColumns))
+		args = make([]any, 0, len(change.NewValues)+len(pkOldVals))
+		args = append(args, change.NewValues...)
 		for i, col := range pkColumns {
-			whereClause[i] = fmt.Sprintf("%s = ?", col)
+			qCol := formatSQLiteIdent(col)
+			if i < len(pkOldVals) && pkOldVals[i] == nil {
+				whereClause[i] = fmt.Sprintf("%s IS NULL", qCol)
+			} else {
+				whereClause[i] = fmt.Sprintf("%s = ?", qCol)
+				if i < len(pkOldVals) {
+					args = append(args, pkOldVals[i])
+				} else {
+					args = append(args, nil)
+				}
+			}
 		}
-		sql = fmt.Sprintf("UPDATE %s.%s SET %s WHERE %s", change.Database, change.Table, strings.Join(setClause, ", "), strings.Join(whereClause, " AND "))
-		args = append(change.NewValues, change.PKOldValues()...)
+		sql = fmt.Sprintf("UPDATE %s SET %s WHERE %s", target, strings.Join(setClause, ", "), strings.Join(whereClause, " AND "))
 	case "DELETE":
 		pkColumns := change.PKColumnsNames()
+		pkOldVals := change.PKOldValues()
 		whereClause := make([]string, len(pkColumns))
+		args = make([]any, 0, len(pkOldVals))
 		for i, col := range pkColumns {
-			whereClause[i] = fmt.Sprintf("%s = ?", col)
+			qCol := formatSQLiteIdent(col)
+			if i < len(pkOldVals) && pkOldVals[i] == nil {
+				whereClause[i] = fmt.Sprintf("%s IS NULL", qCol)
+			} else {
+				whereClause[i] = fmt.Sprintf("%s = ?", qCol)
+				if i < len(pkOldVals) {
+					args = append(args, pkOldVals[i])
+				} else {
+					args = append(args, nil)
+				}
+			}
 		}
-		sql = fmt.Sprintf("DELETE FROM %s.%s WHERE %s", change.Database, change.Table, strings.Join(whereClause, " AND "))
-		args = change.PKOldValues()
+		sql = fmt.Sprintf("DELETE FROM %s WHERE %s", target, strings.Join(whereClause, " AND "))
 	case "SQL":
 		sql = change.Command
-		args = change.Args
+		args = slices.Clone(change.Args)
 	}
 	return sql, args
 }
@@ -420,35 +461,39 @@ func (rowidIdentifyStrategy) String() string {
 func (rowidIdentifyStrategy) ToSQL(change Change) (string, []any) {
 	var sql string
 	var args []any
+	target := formatSQLiteQualifiedTable(change.Database, change.Table)
 	switch change.Operation {
 	case "INSERT":
 		setClause := make([]string, len(change.Columns))
 		for i, col := range change.Columns {
-			setClause[i] = fmt.Sprintf("%s = ?%d", col, i+1)
+			setClause[i] = fmt.Sprintf("%s = ?%d", formatSQLiteIdent(col), i+1)
 		}
 		rowidParam := len(change.NewValues) + 1
-		sql = fmt.Sprintf("INSERT INTO %s.%s (%s, `rowid`) VALUES (%s) ON CONFLICT DO UPDATE SET %s, `rowid` = ?%d",
-			change.Database,
-			change.Table,
-			strings.Join(change.Columns, ", "),
+		sql = fmt.Sprintf("INSERT INTO %s (%s, `rowid`) VALUES (%s) ON CONFLICT DO UPDATE SET %s, `rowid` = ?%d",
+			target,
+			formatSQLiteColumnList(change.Columns),
 			placeholders(rowidParam),
 			strings.Join(setClause, ", "),
 			rowidParam,
 		)
-		args = append(change.NewValues, change.NewRowID)
+		args = make([]any, 0, len(change.NewValues)+1)
+		args = append(args, change.NewValues...)
+		args = append(args, change.NewRowID)
 	case "UPDATE":
 		setClause := make([]string, len(change.Columns))
 		for i, col := range change.Columns {
-			setClause[i] = fmt.Sprintf("%s = ?", col)
+			setClause[i] = fmt.Sprintf("%s = ?", formatSQLiteIdent(col))
 		}
-		sql = fmt.Sprintf("UPDATE %s.%s SET %s WHERE `rowid` = ?", change.Database, change.Table, strings.Join(setClause, ", "))
-		args = append(change.NewValues, change.OldRowID)
+		sql = fmt.Sprintf("UPDATE %s SET %s WHERE `rowid` = ?", target, strings.Join(setClause, ", "))
+		args = make([]any, 0, len(change.NewValues)+1)
+		args = append(args, change.NewValues...)
+		args = append(args, change.OldRowID)
 	case "DELETE":
-		sql = fmt.Sprintf("DELETE FROM %s.%s WHERE `rowid` = ?", change.Database, change.Table)
+		sql = fmt.Sprintf("DELETE FROM %s WHERE `rowid` = ?", target)
 		args = []any{change.OldRowID}
 	case "SQL":
 		sql = change.Command
-		args = change.Args
+		args = slices.Clone(change.Args)
 	}
 	return sql, args
 }
@@ -478,6 +523,10 @@ func changeSetFromProto(req *sqlv1.ChangeSetRequest) *ChangeSet {
 	cs.TransactionID = req.TransactionId
 	cs.Changes = make([]Change, len(req.Changes))
 	for i, item := range req.Changes {
+		var oldVals, newVals, args []any
+		oldVals = haconnect.FromTypedValueList(item.OldValues)
+		newVals = haconnect.FromTypedValueList(item.NewValues)
+		args = haconnect.FromTypedValueList(item.Args)
 		cs.Changes[i] = Change{
 			Database:  item.Database,
 			Table:     item.Table,
@@ -486,10 +535,10 @@ func changeSetFromProto(req *sqlv1.ChangeSetRequest) *ChangeSet {
 			Operation: item.Operation,
 			OldRowID:  item.OldRowid,
 			NewRowID:  item.NewRowid,
-			OldValues: haconnect.FromAnypbList(item.OldValues),
-			NewValues: haconnect.FromAnypbList(item.NewValues),
+			OldValues: oldVals,
+			NewValues: newVals,
 			Command:   item.Command,
-			Args:      haconnect.FromAnypbList(item.Args),
+			Args:      args,
 			TsNs:      item.TsNs,
 		}
 	}
@@ -518,15 +567,15 @@ func changeSetToProto(cs *ChangeSet) (*sqlv1.ChangeSetRequest, error) {
 			TsNs:      item.TsNs,
 		}
 		var err error
-		change.OldValues, err = haconnect.ToAnypbList(item.OldValues)
+		change.OldValues, err = haconnect.ToTypedValueList(item.OldValues)
 		if err != nil {
 			return nil, err
 		}
-		change.NewValues, err = haconnect.ToAnypbList(item.NewValues)
+		change.NewValues, err = haconnect.ToTypedValueList(item.NewValues)
 		if err != nil {
 			return nil, err
 		}
-		change.Args, err = haconnect.ToAnypbList(item.Args)
+		change.Args, err = haconnect.ToTypedValueList(item.Args)
 		if err != nil {
 			return nil, err
 		}
@@ -563,15 +612,10 @@ func (c Change) PKOldValues() []any {
 		return []any{c.OldRowID}
 	}
 	pkValues := make([]any, len(c.PKColumns))
-	if len(c.OldValues) == len(c.Columns) {
-		pkIndex := 0
-		for i, col := range c.Columns {
-			if col == c.PKColumns[pkIndex] {
-				pkValues[pkIndex] = c.OldValues[i]
-				pkIndex++
-				if pkIndex >= len(c.PKColumns) {
-					break
-				}
+	if len(c.OldValues) >= len(c.Columns) && len(c.Columns) > 0 {
+		for pkIdx, pkCol := range c.PKColumns {
+			if colIdx := findColumnIndex(c.Columns, pkCol); colIdx >= 0 && colIdx < len(c.OldValues) {
+				pkValues[pkIdx] = c.OldValues[colIdx]
 			}
 		}
 	}
@@ -583,15 +627,10 @@ func (c Change) PKNewValues() []any {
 		return []any{c.NewRowID}
 	}
 	pkValues := make([]any, len(c.PKColumns))
-	if len(c.NewValues) == len(c.Columns) {
-		pkIndex := 0
-		for i, col := range c.Columns {
-			if col == c.PKColumns[pkIndex] {
-				pkValues[pkIndex] = c.NewValues[i]
-				pkIndex++
-				if pkIndex >= len(c.PKColumns) {
-					break
-				}
+	if len(c.NewValues) >= len(c.Columns) && len(c.Columns) > 0 {
+		for pkIdx, pkCol := range c.PKColumns {
+			if colIdx := findColumnIndex(c.Columns, pkCol); colIdx >= 0 && colIdx < len(c.NewValues) {
+				pkValues[pkIdx] = c.NewValues[colIdx]
 			}
 		}
 	}
@@ -676,4 +715,104 @@ type DebeziumSource struct {
 
 type DebeziumTransaction struct {
 	ID string `json:"id"`
+}
+
+// SequenceNotifier is an optional interface implemented by Publishers and Subscribers
+// that broadcast a channel close whenever their sequence advances, avoiding busy polling.
+type SequenceNotifier interface {
+	SeqNotifyCh() <-chan struct{}
+}
+
+type seqBroadcaster struct {
+	mu sync.Mutex
+	ch chan struct{}
+}
+
+func (b *seqBroadcaster) notifyCh() <-chan struct{} {
+	b.mu.Lock()
+	if b.ch == nil {
+		b.ch = make(chan struct{})
+	}
+	ch := b.ch
+	b.mu.Unlock()
+	return ch
+}
+
+func (b *seqBroadcaster) broadcast() {
+	b.mu.Lock()
+	if b.ch != nil {
+		close(b.ch)
+		b.ch = make(chan struct{})
+	}
+	b.mu.Unlock()
+}
+
+var sqliteReservedKeywords = map[string]struct{}{
+	"abort": {}, "action": {}, "add": {}, "after": {}, "all": {}, "alter": {}, "always": {},
+	"analyze": {}, "and": {}, "as": {}, "asc": {}, "attach": {}, "autoincrement": {},
+	"before": {}, "begin": {}, "between": {}, "by": {}, "cascade": {}, "case": {}, "cast": {},
+	"check": {}, "collate": {}, "column": {}, "commit": {}, "conflict": {}, "constraint": {},
+	"create": {}, "cross": {}, "current": {}, "current_date": {}, "current_time": {},
+	"current_timestamp": {}, "database": {}, "default": {}, "deferrable": {}, "deferred": {},
+	"delete": {}, "desc": {}, "detach": {}, "distinct": {}, "do": {}, "drop": {}, "each": {},
+	"else": {}, "end": {}, "escape": {}, "except": {}, "exclude": {}, "exclusive": {},
+	"exists": {}, "explain": {}, "fail": {}, "filter": {}, "first": {}, "following": {},
+	"for": {}, "foreign": {}, "from": {}, "full": {}, "generated": {}, "glob": {}, "group": {},
+	"groups": {}, "having": {}, "if": {}, "ignore": {}, "immediate": {}, "in": {}, "index": {},
+	"indexed": {}, "initially": {}, "inner": {}, "insert": {}, "instead": {}, "intersect": {},
+	"into": {}, "is": {}, "isnull": {}, "join": {}, "key": {}, "last": {}, "left": {},
+	"like": {}, "limit": {}, "match": {}, "materialized": {}, "natural": {}, "no": {},
+	"not": {}, "nothing": {}, "notnull": {}, "null": {}, "nulls": {}, "of": {}, "offset": {},
+	"on": {}, "or": {}, "order": {}, "others": {}, "outer": {}, "over": {}, "partition": {},
+	"plan": {}, "pragma": {}, "preceding": {}, "primary": {}, "query": {}, "raise": {},
+	"range": {}, "recursive": {}, "references": {}, "regexp": {}, "reindex": {}, "release": {},
+	"rename": {}, "replace": {}, "restrict": {}, "returning": {}, "right": {}, "rollback": {},
+	"row": {}, "rows": {}, "savepoint": {}, "select": {}, "set": {}, "table": {}, "temp": {},
+	"temporary": {}, "then": {}, "ties": {}, "to": {}, "transaction": {}, "trigger": {},
+	"unbounded": {}, "union": {}, "unique": {}, "update": {}, "using": {}, "vacuum": {},
+	"values": {}, "view": {}, "virtual": {}, "when": {}, "where": {}, "window": {}, "with": {},
+	"without": {},
+}
+
+func isSimpleSQLiteIdent(ident string) bool {
+	if ident == "" {
+		return false
+	}
+	if _, reserved := sqliteReservedKeywords[strings.ToLower(ident)]; reserved {
+		return false
+	}
+	for i := 0; i < len(ident); i++ {
+		ch := ident[i]
+		isAlpha := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+		isDigit := ch >= '0' && ch <= '9'
+		if i == 0 && !isAlpha {
+			return false
+		}
+		if !isAlpha && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func formatSQLiteIdent(ident string) string {
+	if isSimpleSQLiteIdent(ident) {
+		return ident
+	}
+	return quoteSQLiteIdent(ident)
+}
+
+func formatSQLiteColumnList(cols []string) string {
+	formatted := make([]string, len(cols))
+	for i, c := range cols {
+		formatted[i] = formatSQLiteIdent(c)
+	}
+	return strings.Join(formatted, ", ")
+}
+
+func formatSQLiteQualifiedTable(database, table string) string {
+	if strings.TrimSpace(database) == "" {
+		return formatSQLiteIdent(table)
+	}
+	return formatSQLiteIdent(database) + "." + formatSQLiteIdent(table)
 }

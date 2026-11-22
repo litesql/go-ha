@@ -67,6 +67,8 @@ type NATSSnapshotter struct {
 	telemetry         *openTelemetry
 	nodeName          string
 	replicationID     string
+	stopCh            chan struct{}
+	closeOnce         sync.Once
 	mu                sync.Mutex
 }
 
@@ -98,6 +100,7 @@ func NewNATSSnapshotter(ctx context.Context, nc *nats.Conn, replicas int, stream
 		objectName:  objectName,
 		db:          db,
 		interval:    interval,
+		stopCh:      make(chan struct{}),
 	}
 	s.latestSnapshotSeq, _ = s.LatestSnapshotSequence(ctx)
 	if info, err := objectStore.GetInfo(ctx, objectName); err == nil {
@@ -107,10 +110,14 @@ func NewNATSSnapshotter(ctx context.Context, nc *nats.Conn, replicas int, stream
 }
 
 func (s *NATSSnapshotter) DB() *sql.DB {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.db
 }
 
 func (s *NATSSnapshotter) SetDB(db *sql.DB) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.db = db
 }
 
@@ -118,6 +125,15 @@ func (s *NATSSnapshotter) LatestSnapshotTime() time.Time {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.latestSnapshotAt
+}
+
+func (s *NATSSnapshotter) Close() error {
+	s.closeOnce.Do(func() {
+		if s.stopCh != nil {
+			close(s.stopCh)
+		}
+	})
+	return nil
 }
 
 func (s *NATSSnapshotter) Start() {
@@ -129,21 +145,34 @@ func (s *NATSSnapshotter) Start() {
 		s.mu.Unlock()
 		return
 	}
+	if s.stopCh == nil {
+		s.stopCh = make(chan struct{})
+	}
+	stopCh := s.stopCh
 	s.started = true
 	s.mu.Unlock()
 	go func() {
 		ticker := time.NewTicker(s.interval)
+		defer ticker.Stop()
 		for {
+			select {
+			case <-stopCh:
+				return
+			default:
+			}
 			sequence, err := s.TakeSnapshot(context.Background())
 			if err != nil {
 				slog.Error("failed to take snapshot", "error", err)
 			} else if sequence > 0 {
 				slog.Debug("snapshot taken", "sequence", sequence)
 			}
-			<-ticker.C
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+			}
 		}
 	}()
-
 }
 
 func (s *NATSSnapshotter) TakeSnapshot(ctx context.Context) (sequence uint64, err error) {
@@ -170,17 +199,19 @@ func (s *NATSSnapshotter) TakeSnapshot(ctx context.Context) (sequence uint64, er
 	}
 	headers := make(nats.Header)
 	headers.Set("seq", fmt.Sprint(sequence))
-	bkpFile := fmt.Sprintf("bkp_%s_%d", s.objectName, time.Now().Nanosecond())
+	bkpFile := fmt.Sprintf("bkp_%s_%d", s.objectName, time.Now().UnixNano())
 	if err := s.objectStore.UpdateMeta(ctx, s.objectName, jetstream.ObjectMeta{
 		Name: bkpFile,
 	}); err != nil && !errors.Is(err, jetstream.ErrUpdateMetaDeleted) {
 		return 0, err
 	}
 	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
 		if err == nil {
-			s.objectStore.Delete(ctx, bkpFile)
+			_ = s.objectStore.Delete(cleanupCtx, bkpFile)
 		} else {
-			s.objectStore.UpdateMeta(ctx, bkpFile, jetstream.ObjectMeta{
+			_ = s.objectStore.UpdateMeta(cleanupCtx, bkpFile, jetstream.ObjectMeta{
 				Name: s.objectName,
 			})
 		}
@@ -189,17 +220,19 @@ func (s *NATSSnapshotter) TakeSnapshot(ctx context.Context) (sequence uint64, er
 	reader, writer := io.Pipe()
 	errReaderCh := make(chan error, 1)
 	errWriterCh := make(chan error, 1)
+	db := s.db
 	go func() {
-		errWriterCh <- s.backupFn(ctx, s.db, writer)
+		errWriterCh <- s.backupFn(ctx, db, writer)
 	}()
 
 	go func() {
-		info, err := s.objectStore.Put(ctx, jetstream.ObjectMeta{
+		info, putErr := s.objectStore.Put(ctx, jetstream.ObjectMeta{
 			Name:    s.objectName,
 			Headers: headers,
 		}, reader)
-		if err != nil {
-			errReaderCh <- err
+		if putErr != nil {
+			_ = reader.CloseWithError(putErr)
+			errReaderCh <- putErr
 		} else {
 			s.latestSnapshotSeq = sequence
 			s.latestSnapshotAt = info.ModTime
@@ -211,15 +244,16 @@ func (s *NATSSnapshotter) TakeSnapshot(ctx context.Context) (sequence uint64, er
 	select {
 	case err2 := <-errWriterCh:
 		if err2 != nil {
-			writer.CloseWithError(err2)
+			_ = writer.CloseWithError(err2)
 			err = errors.Join(err, err2)
 		} else {
-			writer.Close()
+			_ = writer.Close()
 		}
 		select {
 		case err2 := <-errReaderCh:
 			err = errors.Join(err, err2)
 		case <-ctx.Done():
+			_ = reader.CloseWithError(ctx.Err())
 			err = errors.Join(err, ctx.Err())
 		}
 	case err2 := <-errReaderCh:
@@ -227,15 +261,18 @@ func (s *NATSSnapshotter) TakeSnapshot(ctx context.Context) (sequence uint64, er
 		select {
 		case err2 := <-errWriterCh:
 			if err2 != nil {
-				writer.CloseWithError(err2)
+				_ = writer.CloseWithError(err2)
 				err = errors.Join(err, err2)
 			} else {
-				writer.Close()
+				_ = writer.Close()
 			}
 		case <-ctx.Done():
+			_ = writer.CloseWithError(ctx.Err())
 			err = errors.Join(err, ctx.Err())
 		}
 	case <-ctx.Done():
+		_ = writer.CloseWithError(ctx.Err())
+		_ = reader.CloseWithError(ctx.Err())
 		err = ctx.Err()
 	}
 

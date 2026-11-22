@@ -13,8 +13,10 @@ import (
 	"log/slog"
 	"maps"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -23,12 +25,21 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
 
 	sqlv1 "github.com/litesql/go-ha/api/sql/v1"
 	haconnect "github.com/litesql/go-ha/connect"
 )
 
-var processID = time.Now().UnixNano()
+const (
+	natsHeaderNode      = "Ha-Node"
+	natsHeaderProcessID = "Ha-Process-Id"
+)
+
+var (
+	processID    = time.Now().UnixNano()
+	processIDStr = strconv.FormatInt(processID, 10)
+)
 
 type NoopPublisher struct{}
 
@@ -102,6 +113,7 @@ type NATSPublisher struct {
 	sequence        uint64
 	contiguousStart uint64
 	subject         string
+	seqNotify       seqBroadcaster
 }
 
 func NewNATSPublisher(nc *nats.Conn, subject string, timeout time.Duration, streamConfig *jetstream.StreamConfig) (*NATSPublisher, error) {
@@ -137,10 +149,20 @@ func (p *NATSPublisher) Publish(ctx context.Context, cs *ChangeSet) error {
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 	messageID := sha256.Sum256(data)
-	pubAck, err := p.js.Publish(ctx, p.subject, data, jetstream.WithMsgID(hex.EncodeToString(messageID[:])))
+
+	hdr := make(nats.Header, 2)
+	hdr.Set(natsHeaderNode, cs.Node)
+	hdr.Set(natsHeaderProcessID, processIDStr)
+	msg := &nats.Msg{
+		Subject: p.subject,
+		Header:  hdr,
+		Data:    data,
+	}
+	pubAck, err := p.js.PublishMsg(ctx, msg, jetstream.WithMsgID(hex.EncodeToString(messageID[:])))
 	if err != nil {
 		return err
 	}
+	advanced := false
 	p.seqMu.Lock()
 	if pubAck.Sequence > p.sequence {
 		if p.sequence > 0 && pubAck.Sequence == p.sequence+1 {
@@ -149,8 +171,12 @@ func (p *NATSPublisher) Publish(ctx context.Context, cs *ChangeSet) error {
 			p.contiguousStart = pubAck.Sequence
 			p.sequence = pubAck.Sequence
 		}
+		advanced = true
 	}
 	p.seqMu.Unlock()
+	if advanced {
+		p.seqNotify.broadcast()
+	}
 	slog.Debug("published replication message", "stream", pubAck.Stream, "seq", pubAck.Sequence, "subject", p.subject, "duplicate", pubAck.Duplicate)
 	return nil
 }
@@ -167,6 +193,10 @@ func (p *NATSPublisher) SequenceRange() (uint64, uint64) {
 	return p.contiguousStart, p.sequence
 }
 
+func (p *NATSPublisher) SeqNotifyCh() <-chan struct{} {
+	return p.seqNotify.notifyCh()
+}
+
 func NewAsyncNATSPublisher(nc *nats.Conn, subject string, timeout time.Duration, streamConfig *jetstream.StreamConfig) (*OutboxPublisher, error) {
 	pub, err := NewNATSPublisher(nc, subject, timeout, streamConfig)
 	if err != nil {
@@ -177,11 +207,15 @@ func NewAsyncNATSPublisher(nc *nats.Conn, subject string, timeout time.Duration,
 }
 
 type DBPublisher struct {
-	db     *sql.DB
-	mu     sync.Mutex
-	maxAge time.Duration
-	once   sync.Once
-	quit   chan struct{}
+	db        *sql.DB
+	mu        sync.Mutex
+	maxAge    time.Duration
+	closeOnce sync.Once
+	quit      chan struct{}
+	cachedSeq atomic.Uint64
+	seqLoaded atomic.Bool
+	seqNotify seqBroadcaster
+	sharedSub *DBSubscriber
 }
 
 func NewDBPublisher(db *sql.DB, maxAge time.Duration) (*DBPublisher, error) {
@@ -200,18 +234,34 @@ func (p *DBPublisher) Publish(ctx context.Context, cs *ChangeSet) error {
 		return err
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	_, err = p.db.Exec("INSERT INTO ha_changesets(changeset) VALUES(?)", data)
+	res, err := p.db.Exec("INSERT INTO ha_changesets(changeset) VALUES(?)", data)
 	if err != nil {
+		p.mu.Unlock()
 		return err
 	}
+	var seq uint64
+	if id, idErr := res.LastInsertId(); idErr == nil && id > 0 {
+		seq = uint64(id)
+		p.cachedSeq.Store(seq)
+		p.seqLoaded.Store(true)
+	} else {
+		p.seqLoaded.Store(false)
+	}
+	p.mu.Unlock()
+
+	if p.sharedSub != nil && seq > 0 {
+		p.sharedSub.notifySequence(seq)
+	}
+	p.seqNotify.broadcast()
 	return nil
 }
 
 func (p *DBPublisher) Sequence() uint64 {
 	if p.db == nil {
 		return 0
+	}
+	if p.seqLoaded.Load() {
+		return p.cachedSeq.Load()
 	}
 	var seq sql.NullInt64
 	err := p.db.QueryRow("SELECT MAX(seq) FROM ha_changesets").Scan(&seq)
@@ -221,14 +271,27 @@ func (p *DBPublisher) Sequence() uint64 {
 		}
 		return 0
 	}
-	if !seq.Valid {
+	if !seq.Valid || seq.Int64 <= 0 {
+		p.cachedSeq.Store(0)
+		p.seqLoaded.Store(true)
 		return 0
 	}
-	return uint64(seq.Int64)
+	val := uint64(seq.Int64)
+	p.cachedSeq.Store(val)
+	p.seqLoaded.Store(true)
+	return val
+}
+
+func (p *DBPublisher) SeqNotifyCh() <-chan struct{} {
+	return p.seqNotify.notifyCh()
 }
 
 func (p *DBPublisher) Close() error {
-	close(p.quit)
+	p.closeOnce.Do(func() {
+		if p.quit != nil {
+			close(p.quit)
+		}
+	})
 	return nil
 }
 
@@ -236,11 +299,13 @@ func (p *DBPublisher) cleaner() {
 	if p.maxAge <= 0 {
 		return
 	}
+	ticker := time.NewTicker(p.maxAge / 2)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-p.quit:
 			return
-		case <-time.After(p.maxAge / 2):
+		case <-ticker.C:
 			if p.db == nil {
 				continue
 			}
@@ -267,12 +332,14 @@ func (p *DBPublisher) cleaner() {
 }
 
 type TwoPhaseCommitPublisher struct {
-	mu         sync.Mutex
-	sequence   uint64
-	timeout    time.Duration
-	workers    map[string]sqlv1.DatabaseServiceClient
-	workerKeys map[string]string
-	localDB    *sql.DB
+	mu          sync.Mutex
+	sequence    uint64
+	timeout     time.Duration
+	workers     map[string]sqlv1.DatabaseServiceClient
+	clientConns []*grpc.ClientConn
+	workerKeys  map[string]string
+	localDB     *sql.DB
+	closeOnce   sync.Once
 }
 
 // TwoPhaseCommitDecisionTable stores local commit decisions for crash recovery.
@@ -308,20 +375,35 @@ type preparedTwoPhaseCommit struct {
 }
 
 func NewTwoPhaseCommitPublisher(workersKeys map[string]string, timeout time.Duration) (*TwoPhaseCommitPublisher, error) {
-	workers, err := connectTwoPhaseCommitWorkers(workersKeys)
+	workers, clientConns, err := connectTwoPhaseCommitWorkers(workersKeys)
 	if err != nil {
 		return nil, err
 	}
 
 	var sequence uint64 = 1
 	p := TwoPhaseCommitPublisher{
-		sequence:   sequence,
-		timeout:    timeout,
-		workers:    workers,
-		workerKeys: maps.Clone(workersKeys),
+		sequence:    sequence,
+		timeout:     timeout,
+		workers:     workers,
+		clientConns: clientConns,
+		workerKeys:  maps.Clone(workersKeys),
 	}
 
 	return &p, nil
+}
+
+func (p *TwoPhaseCommitPublisher) Close() error {
+	var err error
+	p.closeOnce.Do(func() {
+		p.mu.Lock()
+		conns := p.clientConns
+		p.clientConns = nil
+		p.mu.Unlock()
+		for _, cc := range conns {
+			err = errors.Join(err, cc.Close())
+		}
+	})
+	return err
 }
 
 // BindLocalDB configures the origin database used to persist and recover decisions.
@@ -340,8 +422,10 @@ func (p *TwoPhaseCommitPublisher) BindLocalDB(db *sql.DB) error {
 		);
 		CREATE TABLE IF NOT EXISTS `+haconnect.TwoPhaseCommitTransactionTable+` (
 			transaction_id TEXT PRIMARY KEY,
-			state TEXT NOT NULL
-		)`); err != nil {
+			state TEXT NOT NULL,
+			updated_at INTEGER
+		);
+		CREATE INDEX IF NOT EXISTS idx_`+haconnect.TwoPhaseCommitTransactionTable+`_state_updated ON `+haconnect.TwoPhaseCommitTransactionTable+`(state, updated_at)`); err != nil {
 		return fmt.Errorf("create two-phase commit manager tables: %w", err)
 	}
 	return p.recoverLocalDecisions(context.Background(), db)
@@ -357,7 +441,13 @@ func (p *TwoPhaseCommitPublisher) RecoverTwoPhaseCommits(ctx context.Context) er
 	return p.recoverLocalDecisions(ctx, p.localDB)
 }
 
-// PrepareTwoPhaseCommit prepares each configured remote participant.
+func cloneChangeSetRequestWithType(base *sqlv1.ChangeSetRequest, typ sqlv1.CangeSetRequestType) *sqlv1.ChangeSetRequest {
+	cp := proto.Clone(base).(*sqlv1.ChangeSetRequest)
+	cp.Type = typ
+	return cp
+}
+
+// PrepareTwoPhaseCommit prepares each configured remote participant concurrently.
 func (p *TwoPhaseCommitPublisher) PrepareTwoPhaseCommit(ctx context.Context, cs *ChangeSet) (PreparedTwoPhaseCommit, error) {
 	if p.localDB == nil {
 		return nil, errors.New("two-phase commit publisher is not bound to its local database")
@@ -382,33 +472,54 @@ func (p *TwoPhaseCommitPublisher) PrepareTwoPhaseCommit(ctx context.Context, cs 
 	prepared := &preparedTwoPhaseCommit{
 		publisher: p,
 		req:       req,
-		streams:   make(map[string]grpc.BidiStreamingClient[sqlv1.ChangeSetRequest, sqlv1.ChangeSetResponse]),
+		streams:   make(map[string]grpc.BidiStreamingClient[sqlv1.ChangeSetRequest, sqlv1.ChangeSetResponse], len(p.workers)),
 		cancel:    cancel,
 	}
+
+	var (
+		streamsMu  sync.Mutex
+		prepareErr error
+		wg         sync.WaitGroup
+	)
+	prepareReq := cloneChangeSetRequestWithType(req, sqlv1.CangeSetRequestType_CHANGESET_REQUEST_TYPE_PREPARE)
 	for remote, worker := range p.workers {
-		stream, err := worker.ChangeSet(ctx)
-		if err != nil {
-			prepared.abortPrepared()
-			prepared.close()
-			return nil, err
-		}
-		prepared.streams[remote] = stream
-		if err := stream.Send(req); err != nil {
-			prepared.abortPrepared()
-			prepared.close()
-			return nil, err
-		}
-		resp, err := stream.Recv()
-		if err != nil {
-			prepared.abortPrepared()
-			prepared.close()
-			return nil, err
-		}
-		if resp.Error != "" {
-			prepared.abortPrepared()
-			prepared.close()
-			return nil, fmt.Errorf("worker prepare: %s", resp.Error)
-		}
+		wg.Go(func() {
+			stream, sErr := worker.ChangeSet(ctx)
+			if sErr != nil {
+				streamsMu.Lock()
+				prepareErr = errors.Join(prepareErr, sErr)
+				streamsMu.Unlock()
+				return
+			}
+			streamsMu.Lock()
+			prepared.streams[remote] = stream
+			streamsMu.Unlock()
+
+			if sErr := stream.Send(prepareReq); sErr != nil {
+				streamsMu.Lock()
+				prepareErr = errors.Join(prepareErr, sErr)
+				streamsMu.Unlock()
+				return
+			}
+			resp, rErr := stream.Recv()
+			if rErr != nil {
+				streamsMu.Lock()
+				prepareErr = errors.Join(prepareErr, rErr)
+				streamsMu.Unlock()
+				return
+			}
+			if resp.Error != "" {
+				streamsMu.Lock()
+				prepareErr = errors.Join(prepareErr, fmt.Errorf("worker prepare: %s", resp.Error))
+				streamsMu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	if prepareErr != nil {
+		_ = prepared.abortPrepared()
+		prepared.close()
+		return nil, prepareErr
 	}
 	return prepared, nil
 }
@@ -440,22 +551,40 @@ func (tx *preparedTwoPhaseCommit) Commit(ctx context.Context) error {
 		tx.close()
 		return errors.New("commit decision was not recorded with the local transaction")
 	}
-	tx.req.Type = sqlv1.CangeSetRequestType_CHANGESET_REQUEST_TYPE_COMMIT
+	commitReq := cloneChangeSetRequestWithType(tx.req, sqlv1.CangeSetRequestType_CHANGESET_REQUEST_TYPE_COMMIT)
+	var (
+		errMu     sync.Mutex
+		commitErr error
+		wg        sync.WaitGroup
+	)
 	for _, stream := range tx.streams {
-		if err := stream.Send(tx.req); err != nil {
-			tx.close()
-			return fmt.Errorf("send worker commit: %w", err)
-		}
-		resp, err := stream.Recv()
-		if err != nil {
-			tx.close()
-			return fmt.Errorf("receive worker commit: %w", err)
-		}
-		if resp.Error != "" {
-			tx.close()
-			return fmt.Errorf("worker commit: %s", resp.Error)
-		}
+		wg.Go(func() {
+			if err := stream.Send(commitReq); err != nil {
+				errMu.Lock()
+				commitErr = errors.Join(commitErr, fmt.Errorf("send worker commit: %w", err))
+				errMu.Unlock()
+				return
+			}
+			resp, err := stream.Recv()
+			if err != nil {
+				errMu.Lock()
+				commitErr = errors.Join(commitErr, fmt.Errorf("receive worker commit: %w", err))
+				errMu.Unlock()
+				return
+			}
+			if resp.Error != "" {
+				errMu.Lock()
+				commitErr = errors.Join(commitErr, fmt.Errorf("worker commit: %s", resp.Error))
+				errMu.Unlock()
+			}
+		})
 	}
+	wg.Wait()
+	if commitErr != nil {
+		tx.close()
+		return commitErr
+	}
+
 	if _, err := tx.publisher.localDB.ExecContext(ctx, `DELETE FROM `+TwoPhaseCommitDecisionTable+` WHERE transaction_id = ?`, tx.req.TransactionId); err != nil {
 		tx.close()
 		return fmt.Errorf("delete completed two-phase commit decision: %w", err)
@@ -490,17 +619,28 @@ func (tx *preparedTwoPhaseCommit) Close() {
 }
 
 func (tx *preparedTwoPhaseCommit) abortPrepared() error {
-	tx.req.Type = sqlv1.CangeSetRequestType_CHANGESET_REQUEST_TYPE_ABORT
-	var result error
+	abortReq := cloneChangeSetRequestWithType(tx.req, sqlv1.CangeSetRequestType_CHANGESET_REQUEST_TYPE_ABORT)
+	var (
+		errMu  sync.Mutex
+		result error
+		wg     sync.WaitGroup
+	)
 	for _, stream := range tx.streams {
-		if err := stream.Send(tx.req); err != nil {
-			result = errors.Join(result, err)
-			continue
-		}
-		if _, err := stream.Recv(); err != nil {
-			result = errors.Join(result, err)
-		}
+		wg.Go(func() {
+			if err := stream.Send(abortReq); err != nil {
+				errMu.Lock()
+				result = errors.Join(result, err)
+				errMu.Unlock()
+				return
+			}
+			if _, err := stream.Recv(); err != nil {
+				errMu.Lock()
+				result = errors.Join(result, err)
+				errMu.Unlock()
+			}
+		})
 	}
+	wg.Wait()
 	return result
 }
 
@@ -545,15 +685,28 @@ func (p *TwoPhaseCommitPublisher) recoverLocalDecisions(ctx context.Context, db 
 		if err := json.Unmarshal(item.workers, &workerKeys); err != nil {
 			return fmt.Errorf("decode pending workers %s: %w", item.id, err)
 		}
-		workers, err := connectTwoPhaseCommitWorkers(workerKeys)
-		if err != nil {
-			return fmt.Errorf("connect workers for pending transaction %s: %w", item.id, err)
+
+		workers := p.workers
+		var tempConns []*grpc.ClientConn
+		if !maps.Equal(workerKeys, p.workerKeys) {
+			var connErr error
+			workers, tempConns, connErr = connectTwoPhaseCommitWorkers(workerKeys)
+			if connErr != nil {
+				return fmt.Errorf("connect workers for pending transaction %s: %w", item.id, connErr)
+			}
 		}
-		ctx, cancel := context.WithTimeout(ctx, p.timeout)
+		closeTempConns := func() {
+			for _, cc := range tempConns {
+				_ = cc.Close()
+			}
+		}
+
+		itemCtx, cancel := context.WithTimeout(ctx, p.timeout)
 		for remote, worker := range workers {
-			stream, err := worker.ChangeSet(ctx)
+			stream, err := worker.ChangeSet(itemCtx)
 			if err != nil {
 				cancel()
+				closeTempConns()
 				return err
 			}
 			req.Type = sqlv1.CangeSetRequestType_CHANGESET_REQUEST_TYPE_STATUS
@@ -578,10 +731,12 @@ func (p *TwoPhaseCommitPublisher) recoverLocalDecisions(ctx context.Context, db 
 			_ = stream.CloseSend()
 			if err != nil {
 				cancel()
+				closeTempConns()
 				return fmt.Errorf("recover transaction %s on %s: %w", item.id, remote, err)
 			}
 		}
 		cancel()
+		closeTempConns()
 		if _, err := db.ExecContext(context.Background(), `DELETE FROM `+TwoPhaseCommitDecisionTable+` WHERE transaction_id = ?`, item.id); err != nil {
 			return fmt.Errorf("clear recovered transaction %s: %w", item.id, err)
 		}
@@ -612,7 +767,7 @@ func (p *TwoPhaseCommitPublisher) Publish(ctx context.Context, cs *ChangeSet) (e
 
 	defer func() {
 		for _, stream := range streams {
-			stream.CloseSend()
+			_ = stream.CloseSend()
 		}
 	}()
 
@@ -666,13 +821,20 @@ func (p *TwoPhaseCommitPublisher) Sequence() uint64 {
 	return 0
 }
 
-func connectTwoPhaseCommitWorkers(workersKeys map[string]string) (map[string]sqlv1.DatabaseServiceClient, error) {
-	workers := make(map[string]sqlv1.DatabaseServiceClient)
+func connectTwoPhaseCommitWorkers(workersKeys map[string]string) (map[string]sqlv1.DatabaseServiceClient, []*grpc.ClientConn, error) {
+	workers := make(map[string]sqlv1.DatabaseServiceClient, len(workersKeys))
+	conns := make([]*grpc.ClientConn, 0, len(workersKeys))
+	closeOpened := func() {
+		for _, cc := range conns {
+			_ = cc.Close()
+		}
+	}
 	for remote, token := range workersKeys {
 		u, err := url.Parse(remote)
 		if err != nil {
 			slog.Error("parse url", "error", err)
-			return nil, err
+			closeOpened()
+			return nil, nil, err
 		}
 
 		var dialOpts []grpc.DialOption
@@ -689,11 +851,13 @@ func connectTwoPhaseCommitWorkers(workersKeys map[string]string) (map[string]sql
 		cc, err := grpc.NewClient(u.Host, dialOpts...)
 		if err != nil {
 			slog.Error("grpc connect", "error", err)
-			return nil, err
+			closeOpened()
+			return nil, nil, err
 		}
+		conns = append(conns, cc)
 		workers[remote] = sqlv1.NewDatabaseServiceClient(cc)
 	}
-	return workers, nil
+	return workers, conns, nil
 }
 
 type grpcCredentials struct {
@@ -701,8 +865,12 @@ type grpcCredentials struct {
 }
 
 func (c grpcCredentials) GetRequestMetadata(ctx context.Context, in ...string) (map[string]string, error) {
+	tok := c.token
+	if len(tok) < 7 || !strings.EqualFold(tok[:7], "Bearer ") {
+		tok = "Bearer " + tok
+	}
 	return map[string]string{
-		"authorization": c.token,
+		"authorization": tok,
 	}, nil
 }
 
@@ -714,8 +882,11 @@ type OutboxPublisher struct {
 	publisher Publisher
 	subject   string
 	localDB   *sql.DB
+	dbMu      sync.RWMutex
 	close     chan struct{}
+	notifyCh  chan struct{}
 	once      sync.Once
+	closeOnce sync.Once
 }
 
 // OutboxTable stores local changeset for async publishing.
@@ -733,6 +904,7 @@ func NewOutboxPublisher(publisher Publisher, subject string) *OutboxPublisher {
 		publisher: publisher,
 		subject:   subject,
 		close:     make(chan struct{}),
+		notifyCh:  make(chan struct{}, 1),
 	}
 	go pub.start()
 	return pub
@@ -748,11 +920,31 @@ func (p *OutboxPublisher) BindLocalDB(db *sql.DB) error {
 			subject TEXT, 
 			changeset JSONB, 
 			timestamp DATETIME
-		)`); err != nil {
+		);
+		CREATE INDEX IF NOT EXISTS idx_`+OutboxTable+`_subject_ts ON `+OutboxTable+`(subject, timestamp, rowid)`); err != nil {
 		return fmt.Errorf("create outbox table: %w", err)
 	}
+	p.dbMu.Lock()
 	p.localDB = db
+	p.dbMu.Unlock()
+	p.signalRelay()
 	return nil
+}
+
+func (p *OutboxPublisher) signalRelay() {
+	if p.notifyCh == nil {
+		return
+	}
+	select {
+	case p.notifyCh <- struct{}{}:
+	default:
+	}
+}
+
+func (p *OutboxPublisher) getLocalDB() *sql.DB {
+	p.dbMu.RLock()
+	defer p.dbMu.RUnlock()
+	return p.localDB
 }
 
 func (p *OutboxPublisher) PrepareTwoPhaseCommit(_ context.Context, cs *ChangeSet) (PreparedTwoPhaseCommit, error) {
@@ -786,29 +978,56 @@ func (p *OutboxPublisher) SequenceRange() (uint64, uint64) {
 	return seq, seq
 }
 
-func (p *OutboxPublisher) Close() error {
-	if p.close != nil {
-		close(p.close)
+func (p *OutboxPublisher) SeqNotifyCh() <-chan struct{} {
+	if sn, ok := p.publisher.(SequenceNotifier); ok {
+		return sn.SeqNotifyCh()
 	}
 	return nil
 }
 
+func (p *OutboxPublisher) Close() error {
+	p.closeOnce.Do(func() {
+		if p.close != nil {
+			close(p.close)
+		}
+	})
+	return nil
+}
+
 func (p *OutboxPublisher) start() {
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
 	for {
+		if p.getLocalDB() != nil {
+			for p.relayBatch() {
+				select {
+				case <-p.close:
+					return
+				default:
+				}
+			}
+		}
 		select {
 		case <-p.close:
 			return
-		default:
-			if p.localDB != nil {
-				p.relay()
-			}
-			time.Sleep(10 * time.Millisecond)
+		case <-p.notifyCh:
+		case <-ticker.C:
 		}
 	}
 }
 
 func (p *OutboxPublisher) relay() {
-	rows, err := p.localDB.Query(
+	_ = p.relayBatch()
+}
+
+// relayBatch drains up to outboxRelayBatchSize records and returns true when a full batch
+// was published without error (indicating more records may be immediately available).
+func (p *OutboxPublisher) relayBatch() bool {
+	db := p.getLocalDB()
+	if db == nil {
+		return false
+	}
+	rows, err := db.Query(
 		fmt.Sprintf("SELECT rowid, changeset FROM `%s` WHERE subject = ? ORDER BY timestamp, rowid LIMIT %d", OutboxTable, outboxRelayBatchSize),
 		p.subject,
 	)
@@ -816,7 +1035,7 @@ func (p *OutboxPublisher) relay() {
 		if !errors.Is(err, sql.ErrNoRows) {
 			slog.Error("outbox publisher relay query", "error", err)
 		}
-		return
+		return false
 	}
 
 	type outboxRecord struct {
@@ -829,21 +1048,21 @@ func (p *OutboxPublisher) relay() {
 		if err := rows.Scan(&record.id, &record.changeset); err != nil {
 			slog.Error("outbox publisher relay scan", "error", err)
 			_ = rows.Close()
-			return
+			return false
 		}
 		records = append(records, record)
 	}
 	if err := rows.Err(); err != nil {
 		slog.Error("outbox publisher relay query", "error", err)
 		_ = rows.Close()
-		return
+		return false
 	}
 	if err := rows.Close(); err != nil {
 		slog.Error("outbox publisher relay close query", "error", err)
-		return
+		return false
 	}
 	if len(records) == 0 {
-		return
+		return false
 	}
 
 	publishedIDs := make([]int64, 0, len(records))
@@ -868,14 +1087,19 @@ func (p *OutboxPublisher) relay() {
 		for i, id := range publishedIDs {
 			args[i] = id
 		}
-		_, err = p.localDB.Exec("DELETE FROM "+OutboxTable+" WHERE rowid IN ("+placeholders+")", args...)
+		_, err = db.Exec("DELETE FROM "+OutboxTable+" WHERE rowid IN ("+placeholders+")", args...)
 	}
 	if err != nil {
 		slog.Error("async publisher relay remove from outbox", "error", err)
 	}
 	if retryDelay {
-		time.Sleep(5 * time.Second)
+		select {
+		case <-p.close:
+		case <-time.After(5 * time.Second):
+		}
+		return false
 	}
+	return len(publishedIDs) == outboxRelayBatchSize && err == nil
 }
 
 func (tx *preparedOutboxCommit) RecordCommitDecision(ctx context.Context, write TwoPhaseCommitDecisionWriter) error {
@@ -892,7 +1116,8 @@ func (tx *preparedOutboxCommit) RecordCommitDecision(ctx context.Context, write 
 			subject TEXT, 
 			changeset JSONB, 
 			timestamp DATETIME
-		)`)
+		);
+		CREATE INDEX IF NOT EXISTS idx_`+OutboxTable+`_subject_ts ON `+OutboxTable+`(subject, timestamp, rowid)`)
 		if err != nil {
 			slog.Error("outbox publisher create table", "error", err)
 		}
@@ -901,6 +1126,7 @@ func (tx *preparedOutboxCommit) RecordCommitDecision(ctx context.Context, write 
 }
 
 func (tx *preparedOutboxCommit) Commit(ctx context.Context) error {
+	tx.publisher.signalRelay()
 	return nil
 }
 
@@ -909,6 +1135,7 @@ func (tx *preparedOutboxCommit) Abort() error {
 }
 
 func (tx *preparedOutboxCommit) ResolveCommit(ctx context.Context) (bool, error) {
+	tx.publisher.signalRelay()
 	return true, nil
 }
 
@@ -943,6 +1170,16 @@ func (p *CompositePublisher) Sequence() uint64 {
 		}
 	}
 	return max
+}
+
+func (p *CompositePublisher) Close() error {
+	var err error
+	for _, pub := range p.publishers {
+		if closer, ok := pub.(io.Closer); ok {
+			err = errors.Join(err, closer.Close())
+		}
+	}
+	return err
 }
 
 type delayedStartPublisher struct {

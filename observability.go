@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"strings"
 	"time"
@@ -167,28 +168,16 @@ func (c *Connector) observabilityStatus(ctx context.Context, checkDatabase bool)
 		status.NATSConnected = c.natsConn.IsConnected()
 		status.NATSStatus = c.natsConn.Status().String()
 		if status.NATSConnected {
-			consumerCtx, cancel := context.WithTimeout(ctx, time.Second)
-			defer cancel()
-			info, err := c.subscriber.DeliveredInfo(consumerCtx, "")
-			if err != nil {
-				status.ObservabilityErrors = append(status.ObservabilityErrors, fmt.Sprintf("list replication consumers: %v", err))
-			} else if consumers, ok := info.([]*jetstream.ConsumerInfo); ok {
-				for _, consumer := range consumers {
-					if consumer == nil || consumer.Config.FilterSubject != c.replicationSubject {
-						continue
-					}
-					node := consumer.Config.Description
-					if node == "" {
-						node = c.consumerNodeName(consumer.Name)
-					}
-					lag := uint64(consumer.NumAckPending) + consumer.NumPending
+			lagByNode, errMsg := c.collectConsumerLag(ctx)
+			if errMsg != "" {
+				status.ObservabilityErrors = append(status.ObservabilityErrors, errMsg)
+			} else {
+				for node, lag := range lagByNode {
 					status.ReplicationLagByNode[node] = lag
 					if node == c.name {
 						status.ReplicationLag = lag
 					}
 				}
-			} else {
-				status.ObservabilityErrors = append(status.ObservabilityErrors, "list replication consumers: unexpected response type")
 			}
 		}
 	}
@@ -201,10 +190,11 @@ func (c *Connector) observabilityStatus(ctx context.Context, checkDatabase bool)
 
 	status.Ready = started
 	if checkDatabase && status.Ready {
-		if c.db == nil {
+		db := c.DB()
+		if db == nil {
 			status.Ready = false
 			status.ObservabilityErrors = append(status.ObservabilityErrors, "database is not initialized")
-		} else if err := c.db.PingContext(ctx); err != nil {
+		} else if err := db.PingContext(ctx); err != nil {
 			status.Ready = false
 			status.ObservabilityErrors = append(status.ObservabilityErrors, fmt.Sprintf("database ping failed: %v", err))
 		}
@@ -219,6 +209,51 @@ func (c *Connector) observabilityStatus(ctx context.Context, checkDatabase bool)
 		status.Status = "not_ready"
 	}
 	return status
+}
+
+func (c *Connector) collectConsumerLag(ctx context.Context) (map[string]uint64, string) {
+	const lagCacheTTL = 500 * time.Millisecond
+
+	c.obsMu.Lock()
+	if !c.obsLagCachedAt.IsZero() && time.Since(c.obsLagCachedAt) < lagCacheTTL {
+		cached := maps.Clone(c.obsLagCache)
+		cachedErr := c.obsLagErr
+		c.obsMu.Unlock()
+		return cached, cachedErr
+	}
+	c.obsMu.Unlock()
+
+	consumerCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+
+	lagByNode := make(map[string]uint64)
+	var errMsg string
+	info, err := c.subscriber.DeliveredInfo(consumerCtx, "")
+	if err != nil {
+		errMsg = fmt.Sprintf("list replication consumers: %v", err)
+	} else if consumers, ok := info.([]*jetstream.ConsumerInfo); ok {
+		for _, consumer := range consumers {
+			if consumer == nil || consumer.Config.FilterSubject != c.replicationSubject {
+				continue
+			}
+			node := consumer.Config.Description
+			if node == "" {
+				node = c.consumerNodeName(consumer.Name)
+			}
+			lag := uint64(consumer.NumAckPending) + consumer.NumPending
+			lagByNode[node] = lag
+		}
+	} else {
+		errMsg = "list replication consumers: unexpected response type"
+	}
+
+	c.obsMu.Lock()
+	c.obsLagCache = maps.Clone(lagByNode)
+	c.obsLagErr = errMsg
+	c.obsLagCachedAt = time.Now()
+	c.obsMu.Unlock()
+
+	return lagByNode, errMsg
 }
 
 func (c *Connector) consumerNodeName(consumer string) string {

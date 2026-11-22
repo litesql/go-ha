@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -75,6 +76,7 @@ type NATSSubscriber struct {
 	nc            *nats.Conn
 	js            jetstream.JetStream
 	consumer      jetstream.Consumer
+	consumeCtx    jetstream.ConsumeContext
 	node          string
 	durable       string
 	stream        string
@@ -85,6 +87,7 @@ type NATSSubscriber struct {
 	interceptor   ChangeSetInterceptor
 	applyStrategy sqlStrategy
 	telemetry     *openTelemetry
+	seqNotify     seqBroadcaster
 }
 
 type NATSSubscriberConfig struct {
@@ -125,7 +128,6 @@ func NewNATSSubscriber(cfg NATSSubscriberConfig) (*NATSSubscriber, error) {
 				return nil, fmt.Errorf("invalid subscriber start sequence: %w", err)
 			}
 			break
-
 		}
 		matched, err = regexp.MatchString(`^by_start_time=\w+`, cfg.Policy)
 		if err != nil {
@@ -192,29 +194,39 @@ func NewNATSSubscriber(cfg NATSSubscriberConfig) (*NATSSubscriber, error) {
 }
 
 func (s *NATSSubscriber) DB() *sql.DB {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.db
 }
 
 func (s *NATSSubscriber) SetDB(db *sql.DB) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.db = db
 }
 
 func (s *NATSSubscriber) Start() error {
-	conn, err := s.db.Conn(context.Background())
+	db := s.DB()
+	if db == nil {
+		return errors.New("subscriber database is not initialized")
+	}
+	conn, err := db.Conn(context.Background())
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
 
-	err = s.connProvider.DisableHooks(conn)
-	if err != nil {
-		return err
+	if s.connProvider != nil {
+		err = s.connProvider.DisableHooks(conn)
+		if err != nil {
+			return err
+		}
+		defer s.connProvider.EnableHooks(conn)
 	}
-	defer s.connProvider.EnableHooks(conn)
 
 	ctx := ContextLocalDB(context.Background(), true)
 
-	_, err = conn.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS "+controlTableName+"(subject TEXT UNIQUE, received_seq INTEGER, updated_at DATETIME)")
+	_, err = conn.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS "+controlTableName+"(subject TEXT UNIQUE, received_seq, updated_at DATETIME)")
 	if err != nil {
 		return err
 	}
@@ -227,19 +239,35 @@ func (s *NATSSubscriber) Start() error {
 	s.seqMu.Lock()
 	s.streamSeq = recv
 	s.seqMu.Unlock()
+	s.seqNotify.broadcast()
+
 	s.mu.Lock()
 	if s.started {
 		s.mu.Unlock()
 		return nil
 	}
-	s.started = true
-	s.mu.Unlock()
-	_, err = s.consumer.Consume(s.handler)
+	consumeCtx, err := s.consumer.Consume(s.handler)
 	if err != nil {
+		s.mu.Unlock()
 		slog.Error("failed to start replication consumer", "error", err, "durable", s.durable, "subject", s.subject)
 		return err
 	}
+	s.consumeCtx = consumeCtx
+	s.started = true
+	s.mu.Unlock()
 
+	return nil
+}
+
+func (s *NATSSubscriber) Close() error {
+	s.mu.Lock()
+	consumeCtx := s.consumeCtx
+	s.consumeCtx = nil
+	s.started = false
+	s.mu.Unlock()
+	if consumeCtx != nil {
+		consumeCtx.Stop()
+	}
 	return nil
 }
 
@@ -247,6 +275,10 @@ func (s *NATSSubscriber) LatestSeq() uint64 {
 	s.seqMu.RLock()
 	defer s.seqMu.RUnlock()
 	return s.streamSeq
+}
+
+func (s *NATSSubscriber) SeqNotifyCh() <-chan struct{} {
+	return s.seqNotify.notifyCh()
 }
 
 func (s *NATSSubscriber) RemoveConsumer(ctx context.Context, name string) error {
@@ -274,12 +306,12 @@ func (s *NATSSubscriber) DeliveredInfo(ctx context.Context, name string) (any, e
 		return info, nil
 	}
 	listConsumers := stream.ListConsumers(ctx)
-	if listConsumers.Err() != nil {
-		return nil, listConsumers.Err()
-	}
 	listInfo := make([]*jetstream.ConsumerInfo, 0)
 	for info := range listConsumers.Info() {
 		listInfo = append(listInfo, info)
+	}
+	if listConsumers.Err() != nil {
+		return nil, listConsumers.Err()
 	}
 	return listInfo, nil
 }
@@ -300,25 +332,26 @@ func (s *NATSSubscriber) HistoryBySeq(ctx context.Context, startSeq uint64) ([]h
 		DeliverPolicy:     jetstream.DeliverByStartSequencePolicy,
 		OptStartSeq:       startSeq,
 		MaxAckPending:     1,
-		InactiveThreshold: 2 * time.Second,
+		InactiveThreshold: 5 * time.Second,
 	}, max)
 }
 
 func (s *NATSSubscriber) HistoryByTime(ctx context.Context, duration time.Duration) ([]haconnect.HistoryItem, error) {
+	if duration <= 0 {
+		return nil, fmt.Errorf("duration must be greater than 0")
+	}
 	startTime := time.Now().Add(-duration)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	max := s.LatestSeq()
-	if duration <= 0 {
-		return nil, fmt.Errorf("duration must be greater than 0")
-	}
 	slog.Debug("retrieve history by time", "subject", s.subject, "start_time", startTime)
 	return s.history(ctx, jetstream.ConsumerConfig{
-		AckPolicy:     jetstream.AckExplicitPolicy,
-		FilterSubject: s.subject,
-		DeliverPolicy: jetstream.DeliverByStartTimePolicy,
-		OptStartTime:  &startTime,
-		MaxAckPending: 1,
+		AckPolicy:         jetstream.AckExplicitPolicy,
+		FilterSubject:     s.subject,
+		DeliverPolicy:     jetstream.DeliverByStartTimePolicy,
+		OptStartTime:      &startTime,
+		MaxAckPending:     1,
+		InactiveThreshold: 5 * time.Second,
 	}, max)
 }
 
@@ -339,100 +372,170 @@ func (s *NATSSubscriber) UndoBySeq(ctx context.Context, startSeq uint64, filterT
 		DeliverPolicy:     jetstream.DeliverByStartSequencePolicy,
 		OptStartSeq:       startSeq,
 		MaxAckPending:     1,
-		InactiveThreshold: 2 * time.Second,
+		InactiveThreshold: 5 * time.Second,
 	}, max, filterType, filterEntities)
 }
 
 func (s *NATSSubscriber) UndoByTime(ctx context.Context, duration time.Duration, filterType haconnect.UndoFilter, filterEntities map[string][]int64) error {
+	if duration <= 0 {
+		return fmt.Errorf("duration must be greater than 0")
+	}
 	startTime := time.Now().Add(-duration)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	max := s.LatestSeq()
-	if duration <= 0 {
-		return fmt.Errorf("duration must be greater than 0")
-	}
 	slog.Debug("starting undo by time", "subject", s.subject, "start_time", startTime)
 	return s.undo(ctx, jetstream.ConsumerConfig{
-		AckPolicy:     jetstream.AckExplicitPolicy,
-		FilterSubject: s.subject,
-		DeliverPolicy: jetstream.DeliverByStartTimePolicy,
-		OptStartTime:  &startTime,
-		MaxAckPending: 1,
+		AckPolicy:         jetstream.AckExplicitPolicy,
+		FilterSubject:     s.subject,
+		DeliverPolicy:     jetstream.DeliverByStartTimePolicy,
+		OptStartTime:      &startTime,
+		MaxAckPending:     1,
+		InactiveThreshold: 5 * time.Second,
 	}, max, filterType, filterEntities)
 }
 
+func (s *NATSSubscriber) resolveSubjectTargetSeq(ctx context.Context, capSeq uint64) uint64 {
+	stream, err := s.js.Stream(ctx, s.stream)
+	if err != nil {
+		return capSeq
+	}
+	lastMsg, err := stream.GetLastMsgForSubject(ctx, s.subject)
+	if err != nil || lastMsg == nil {
+		return 0
+	}
+	if capSeq > 0 && lastMsg.Sequence > capSeq {
+		return capSeq
+	}
+	return lastMsg.Sequence
+}
+
+func (s *NATSSubscriber) deleteEphemeralConsumer(cons jetstream.Consumer) {
+	if cons == nil || cons.CachedInfo() == nil || cons.CachedInfo().Name == "" {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = s.js.DeleteConsumer(cleanupCtx, s.stream, cons.CachedInfo().Name)
+}
+
 func (s *NATSSubscriber) history(ctx context.Context, cc jetstream.ConsumerConfig, max uint64) ([]haconnect.HistoryItem, error) {
+	targetSeq := s.resolveSubjectTargetSeq(ctx, max)
+	if targetSeq == 0 {
+		return nil, nil
+	}
 	cons, err := s.js.CreateConsumer(ctx, s.stream, cc)
 	if err != nil {
 		return nil, err
 	}
+	defer s.deleteEphemeralConsumer(cons)
 
-	items := make([]haconnect.HistoryItem, 0)
-	dedup := make(map[uint64]struct{})
-	done := make(chan struct{})
-	var hasData bool
+	if info := cons.CachedInfo(); info != nil && info.NumPending == 0 {
+		return []haconnect.HistoryItem{}, nil
+	}
+
+	var (
+		stateMu  sync.Mutex
+		items    = make([]haconnect.HistoryItem, 0)
+		dedup    = make(map[uint64]struct{})
+		done     = make(chan struct{}, 1)
+		doneOnce sync.Once
+		hasData  atomic.Bool
+	)
+	signalDone := func() {
+		doneOnce.Do(func() {
+			done <- struct{}{}
+		})
+	}
+
 	iter, err := cons.Consume(func(msg jetstream.Msg) {
-		hasData = true
+		hasData.Store(true)
 		meta, err := msg.Metadata()
 		if err != nil {
 			slog.Error("failed to get message metadata for history", "error", err, "subject", msg.Subject())
 			return
 		}
+		stateMu.Lock()
 		if _, ok := dedup[meta.Sequence.Stream]; ok {
-			err = msg.Ack()
-			if err != nil {
+			stateMu.Unlock()
+			if err := msg.Ack(); err != nil {
 				slog.Error("failed to ack message for history", "error", err, "subject", msg.Subject(), "stream_seq", meta.Sequence.Stream)
+			}
+			if meta.Sequence.Stream >= targetSeq {
+				signalDone()
 			}
 			return
 		}
 		dedup[meta.Sequence.Stream] = struct{}{}
+		stateMu.Unlock()
+
 		var cs ChangeSet
 		err = json.Unmarshal(msg.Data(), &cs)
 		if err != nil {
-			slog.Error("failed to unmarshal replication message", "error", err, "stream_seq", cs.StreamSeq)
-			s.ack(msg, meta)
+			slog.Error("failed to unmarshal replication message", "error", err, "stream_seq", meta.Sequence.Stream)
+			_ = msg.Ack()
+			if meta.Sequence.Stream >= targetSeq {
+				signalDone()
+			}
 			return
 		}
-		cs.StreamSeq = meta.Sequence.Stream
-		cs.SetStrategy(s.applyStrategy)
-		item := cs.toItem()
-		if len(item.SQL) > 0 {
-			items = append(items, item)
+		if meta.Sequence.Stream <= max {
+			cs.StreamSeq = meta.Sequence.Stream
+			cs.SetStrategy(s.applyStrategy)
+			item := cs.toItem()
+			if len(item.SQL) > 0 {
+				stateMu.Lock()
+				items = append(items, item)
+				stateMu.Unlock()
+			}
 		}
-		err = msg.Ack()
-		if err != nil {
-			slog.Error("failed to ack message for undo", "error", err, "subject", msg.Subject(), "stream_seq", meta.Sequence.Stream)
+		if err := msg.Ack(); err != nil {
+			slog.Error("failed to ack message for history", "error", err, "subject", msg.Subject(), "stream_seq", meta.Sequence.Stream)
 		}
-		if meta.Sequence.Stream >= max {
-			done <- struct{}{}
-			return
+		if meta.Sequence.Stream >= targetSeq {
+			signalDone()
 		}
 	})
 	if err != nil {
 		return nil, err
 	}
+	defer iter.Stop()
 
-	for {
-		select {
-		case <-iter.Closed():
-			return nil, fmt.Errorf("consumer was closed while retrieving history")
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-done:
-			iter.Stop()
-			return items, nil
-		case <-time.After(30 * time.Second):
-			if !hasData {
-				return nil, fmt.Errorf("timed out: no history data available in stream")
-			}
+	timeout := time.NewTimer(30 * time.Second)
+	defer timeout.Stop()
+
+	select {
+	case <-iter.Closed():
+		return nil, fmt.Errorf("consumer was closed while retrieving history")
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-done:
+		stateMu.Lock()
+		defer stateMu.Unlock()
+		return items, nil
+	case <-timeout.C:
+		if !hasData.Load() {
+			return nil, fmt.Errorf("timed out: no history data available in stream")
 		}
+		stateMu.Lock()
+		defer stateMu.Unlock()
+		return items, nil
 	}
 }
 
 func (s *NATSSubscriber) undo(ctx context.Context, cc jetstream.ConsumerConfig, max uint64, filter haconnect.UndoFilter, tableIds map[string][]int64) error {
+	targetSeq := s.resolveSubjectTargetSeq(ctx, max)
+	if targetSeq == 0 {
+		return nil
+	}
 	cons, err := s.js.CreateConsumer(ctx, s.stream, cc)
 	if err != nil {
 		return err
+	}
+	defer s.deleteEphemeralConsumer(cons)
+
+	if info := cons.CachedInfo(); info != nil && info.NumPending == 0 {
+		return nil
 	}
 
 	var undoChangeSet ChangeSet
@@ -443,100 +546,134 @@ func (s *NATSSubscriber) undo(ctx context.Context, cc jetstream.ConsumerConfig, 
 	undoChangeSet.SetConnProvider(s.connProvider)
 	undoChangeSet.SetInterceptor(s.interceptor)
 
-	dedup := make(map[uint64]struct{})
-	done := make(chan struct{}, 1)
-	var hasData bool
-	first := true
+	var (
+		stateMu  sync.Mutex
+		dedup    = make(map[uint64]struct{})
+		done     = make(chan struct{}, 1)
+		doneOnce sync.Once
+		hasData  atomic.Bool
+		first    = true
+	)
+	signalDone := func() {
+		doneOnce.Do(func() {
+			done <- struct{}{}
+		})
+	}
+
 	iter, err := cons.Consume(func(msg jetstream.Msg) {
-		hasData = true
+		hasData.Store(true)
 		meta, err := msg.Metadata()
 		if err != nil {
 			slog.Error("failed to get message metadata for undo", "error", err, "subject", msg.Subject())
 			return
 		}
+		stateMu.Lock()
 		if _, ok := dedup[meta.Sequence.Stream]; ok {
-			err = msg.Ack()
-			if err != nil {
+			stateMu.Unlock()
+			if err := msg.Ack(); err != nil {
 				slog.Error("failed to ack message for undo", "error", err, "subject", msg.Subject(), "stream_seq", meta.Sequence.Stream)
+			}
+			if meta.Sequence.Stream >= targetSeq {
+				signalDone()
 			}
 			return
 		}
 		dedup[meta.Sequence.Stream] = struct{}{}
+		stateMu.Unlock()
+
 		var cs ChangeSet
 		err = json.Unmarshal(msg.Data(), &cs)
 		if err != nil {
-			slog.Error("failed to unmarshal replication message", "error", err, "stream_seq", cs.StreamSeq)
+			slog.Error("failed to unmarshal replication message", "error", err, "stream_seq", meta.Sequence.Stream)
 			if err := msg.Ack(); err != nil {
 				slog.Error("failed to ack message for undo", "error", err, "subject", msg.Subject(), "stream_seq", meta.Sequence.Stream)
 			}
+			if meta.Sequence.Stream >= targetSeq {
+				signalDone()
+			}
 			return
 		}
-		if first && len(tableIds) == 0 && filter != haconnect.UndoFilterNone {
-			first = false
-			tableIds = make(map[string][]int64)
-			for _, change := range cs.Changes {
-				switch change.Operation {
-				case "INSERT":
-					tableIds[change.Table] = append(tableIds[change.Table], change.NewRowID)
-				case "DELETE":
-					tableIds[change.Table] = append(tableIds[change.Table], change.OldRowID)
-				case "UPDATE":
-					tableIds[change.Table] = append(tableIds[change.Table], change.OldRowID, change.NewRowID)
+		if meta.Sequence.Stream <= max {
+			stateMu.Lock()
+			if first && len(tableIds) == 0 && filter != haconnect.UndoFilterNone {
+				first = false
+				tableIds = make(map[string][]int64)
+				for _, change := range cs.Changes {
+					switch change.Operation {
+					case "INSERT":
+						tableIds[change.Table] = append(tableIds[change.Table], change.NewRowID)
+					case "DELETE":
+						tableIds[change.Table] = append(tableIds[change.Table], change.OldRowID)
+					case "UPDATE":
+						tableIds[change.Table] = append(tableIds[change.Table], change.OldRowID, change.NewRowID)
+					}
 				}
+				slog.Debug("filtering undo changes by affected tables and rowids", "subject", s.subject, "table_ids", tableIds)
 			}
-			slog.Debug("filtering undo changes by affected tables and rowids", "subject", s.subject, "table_ids", tableIds)
-		}
-		affected := true
-		if filter == haconnect.UndoFilterTransaction {
-			affected = false
-			for _, change := range cs.Changes {
-				for _, rowid := range tableIds[change.Table] {
-					if change.OldRowID == rowid || change.NewRowID == rowid {
-						affected = true
+			affected := true
+			if filter == haconnect.UndoFilterTransaction {
+				affected = false
+				for _, change := range cs.Changes {
+					for _, rowid := range tableIds[change.Table] {
+						if change.OldRowID == rowid || change.NewRowID == rowid {
+							affected = true
+							break
+						}
+					}
+					if affected {
 						break
 					}
 				}
-				if affected {
-					break
-				}
 			}
-		}
 
-		if affected {
-			undoChangeSet.Changes = append(undoChangeSet.Changes, cs.Changes...)
+			if affected {
+				undoChangeSet.Changes = append(undoChangeSet.Changes, cs.Changes...)
+			}
+			stateMu.Unlock()
 		}
-		err = msg.Ack()
-		if err != nil {
+		if err := msg.Ack(); err != nil {
 			slog.Error("failed to ack message for undo", "error", err, "subject", msg.Subject(), "stream_seq", meta.Sequence.Stream)
 		}
-		if meta.Sequence.Stream >= max {
-			done <- struct{}{}
-			return
+		if meta.Sequence.Stream >= targetSeq {
+			signalDone()
 		}
 	})
 	if err != nil {
 		return err
 	}
+	defer iter.Stop()
 
-	for {
-		select {
-		case <-iter.Closed():
-			return fmt.Errorf("consumer was closed while retrieving history for undo")
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-done:
-			iter.Stop()
-			if filter == haconnect.UndoFilterEntity {
-				undoChangeSet.Changes = filterEntityChanges(undoChangeSet.Changes, tableIds)
-			}
-			undoChangeSet.Changes = reverseChanges(undoChangeSet.Changes)
-			slices.Reverse(undoChangeSet.Changes)
-			return propagateChangeSet(ctx, undoChangeSet, s.db)
-		case <-time.After(30 * time.Second):
-			if !hasData {
-				return fmt.Errorf("timed out: no history data available in stream for undo")
-			}
+	timeout := time.NewTimer(30 * time.Second)
+	defer timeout.Stop()
+
+	select {
+	case <-iter.Closed():
+		return fmt.Errorf("consumer was closed while retrieving history for undo")
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-done:
+		iter.Stop()
+		stateMu.Lock()
+		if filter == haconnect.UndoFilterEntity {
+			undoChangeSet.Changes = filterEntityChanges(undoChangeSet.Changes, tableIds)
 		}
+		undoChangeSet.Changes = reverseChanges(undoChangeSet.Changes)
+		slices.Reverse(undoChangeSet.Changes)
+		stateMu.Unlock()
+		return propagateChangeSet(ctx, undoChangeSet, s.DB())
+	case <-timeout.C:
+		if !hasData.Load() {
+			return fmt.Errorf("timed out: no history data available in stream for undo")
+		}
+		iter.Stop()
+		stateMu.Lock()
+		if filter == haconnect.UndoFilterEntity {
+			undoChangeSet.Changes = filterEntityChanges(undoChangeSet.Changes, tableIds)
+		}
+		undoChangeSet.Changes = reverseChanges(undoChangeSet.Changes)
+		slices.Reverse(undoChangeSet.Changes)
+		stateMu.Unlock()
+		return propagateChangeSet(ctx, undoChangeSet, s.DB())
 	}
 }
 
@@ -549,12 +686,64 @@ func propagateChangeSet(ctx context.Context, cs ChangeSet, db *sql.DB) error {
 	return cs.propagate(ctx, conn)
 }
 
+func (s *NATSSubscriber) recordSelfSequence(meta *jetstream.MsgMetadata, cs *ChangeSet) error {
+	db := s.DB()
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		slog.Error("failed to get db conn to process replication message", "error", err)
+		return err
+	}
+	defer conn.Close()
+
+	if s.connProvider != nil {
+		err = s.connProvider.DisableHooks(conn)
+		if err != nil {
+			slog.Error("failed to disable hooks on db conn to process replication message", "error", err)
+			return err
+		}
+		defer s.connProvider.EnableHooks(conn)
+	}
+
+	localCtx := ContextLocalDB(context.Background(), true)
+	if cs != nil {
+		if recorder, ok := s.interceptor.(selfChangeSetRecorder); ok {
+			if err := recorder.recordSelfChangeSet(localCtx, cs, conn); err != nil {
+				slog.Debug("failed to record self changeset in interceptor", "subject", s.subject, "seq", meta.Sequence.Stream, "error", err)
+			}
+		}
+	}
+
+	_, err = conn.ExecContext(localCtx,
+		"REPLACE INTO "+controlTableName+"(subject, received_seq, updated_at) VALUES(?, ?, ?)",
+		s.subject, meta.Sequence.Stream, time.Now().Format(time.RFC3339Nano))
+	if err != nil {
+		slog.Debug("failed to update "+controlTableName+" table", "subject", s.subject, "seq", meta.Sequence.Stream, "error", err)
+	}
+	return nil
+}
+
 func (s *NATSSubscriber) handler(msg jetstream.Msg) {
 	meta, err := msg.Metadata()
 	if err != nil {
 		slog.Error("failed to get message metadata", "error", err, "subject", msg.Subject())
 		return
 	}
+
+	// Fast-path: skip JSON unmarshaling of our own published messages when NATS headers
+	// identify this process and the configured interceptor does not need the ChangeSet payload.
+	_, needsSelfRecord := s.interceptor.(selfChangeSetRecorder)
+	if !needsSelfRecord {
+		if hdrs := msg.Headers(); len(hdrs) > 0 &&
+			hdrs.Get(natsHeaderNode) == s.node &&
+			hdrs.Get(natsHeaderProcessID) == processIDStr {
+			if err := s.recordSelfSequence(meta, nil); err != nil {
+				return
+			}
+			s.ack(msg, meta)
+			return
+		}
+	}
+
 	var cs ChangeSet
 	cs.StreamSeq = meta.Sequence.Stream
 	cs.Subject = s.subject
@@ -569,32 +758,8 @@ func (s *NATSSubscriber) handler(msg jetstream.Msg) {
 	}
 	if cs.Node == s.node && cs.ProcessID == processID {
 		// Ignore changes originated from this process and node itself
-		conn, err := s.db.Conn(context.Background())
-		if err != nil {
-			slog.Error("failed to get db conn to process replication message", "error", err)
+		if err := s.recordSelfSequence(meta, &cs); err != nil {
 			return
-		}
-		defer conn.Close()
-
-		err = s.connProvider.DisableHooks(conn)
-		if err != nil {
-			slog.Error("failed to disable hooks on db conn to process replication message", "error", err)
-			return
-		}
-		defer s.connProvider.EnableHooks(conn)
-
-		localCtx := ContextLocalDB(context.Background(), true)
-		if recorder, ok := s.interceptor.(selfChangeSetRecorder); ok {
-			if err := recorder.recordSelfChangeSet(localCtx, &cs, conn); err != nil {
-				slog.Debug("failed to record self changeset in interceptor", "subject", s.subject, "seq", meta.Sequence.Stream, "error", err)
-			}
-		}
-
-		_, err = conn.ExecContext(localCtx,
-			"REPLACE INTO "+controlTableName+"(subject, received_seq, updated_at) VALUES(?, ?, ?)",
-			s.subject, meta.Sequence.Stream, time.Now().Format(time.RFC3339Nano))
-		if err != nil {
-			slog.Debug("failed to update "+controlTableName+" table", "subject", s.subject, "seq", meta.Sequence.Stream, "error", err)
 		}
 		s.ack(msg, meta)
 		return
@@ -616,7 +781,7 @@ func (s *NATSSubscriber) handler(msg jetstream.Msg) {
 			attribute.Int("changeset.change_count", len(cs.Changes)),
 		)
 	}
-	err = cs.Apply(ctx, s.db)
+	err = cs.Apply(ctx, s.DB())
 	if s.telemetry != nil {
 		s.telemetry.recordApply(ctx, started, err, s.node, cs.Filename)
 		if err != nil {
@@ -637,19 +802,28 @@ func (s *NATSSubscriber) ack(msg jetstream.Msg, meta *jetstream.MsgMetadata) {
 	if err != nil {
 		slog.Error("failed to ack message", "error", err, "subject", msg.Subject(), "stream_seq", meta.Sequence.Stream)
 	}
+	advanced := false
 	s.seqMu.Lock()
 	if meta.Sequence.Stream > s.streamSeq {
 		s.streamSeq = meta.Sequence.Stream
+		advanced = true
 	}
 	s.seqMu.Unlock()
+	if advanced {
+		s.seqNotify.broadcast()
+	}
 }
 
 type DBSubscriber struct {
 	historyDB     *sql.DB
 	db            *sql.DB
+	mu            sync.RWMutex
 	connProvider  ConnHooksProvider
 	interceptor   ChangeSetInterceptor
 	applyStrategy sqlStrategy
+	cachedSeq     atomic.Uint64
+	seqShared     atomic.Bool
+	seqNotify     seqBroadcaster
 
 	subject string
 }
@@ -677,20 +851,49 @@ func NewDBSubscriber(cfg DBSubscriberConfig) (*DBSubscriber, error) {
 }
 
 func (s *DBSubscriber) DB() *sql.DB {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.db
 }
 
 func (s *DBSubscriber) SetDB(db *sql.DB) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.db = db
 }
 
+func (s *DBSubscriber) notifySequence(seq uint64) {
+	for {
+		cur := s.cachedSeq.Load()
+		if seq <= cur {
+			return
+		}
+		if s.cachedSeq.CompareAndSwap(cur, seq) {
+			s.seqShared.Store(true)
+			s.seqNotify.broadcast()
+			return
+		}
+	}
+}
+
+func (s *DBSubscriber) SeqNotifyCh() <-chan struct{} {
+	return s.seqNotify.notifyCh()
+}
+
 func (s *DBSubscriber) Start() error {
+	var seq sql.NullInt64
+	if err := s.historyDB.QueryRowContext(ContextLocalDB(context.Background(), true), "SELECT MAX(seq) FROM ha_changesets").Scan(&seq); err == nil && seq.Valid && seq.Int64 > 0 {
+		s.cachedSeq.Store(uint64(seq.Int64))
+	}
 	return s.historyDB.QueryRowContext(ContextLocalDB(context.Background(), true), "SELECT file FROM pragma_database_list WHERE name = 'main'").Scan(&s.subject)
 }
 
 func (s *DBSubscriber) LatestSeq() uint64 {
 	if s.historyDB == nil {
 		return 0
+	}
+	if s.seqShared.Load() {
+		return s.cachedSeq.Load()
 	}
 	var seq sql.NullInt64
 	err := s.historyDB.QueryRowContext(ContextLocalDB(context.Background(), true), "SELECT MAX(seq) FROM ha_changesets").Scan(&seq)
@@ -701,7 +904,7 @@ func (s *DBSubscriber) LatestSeq() uint64 {
 		slog.Error("failed to get latest changeset sequence", "error", err)
 		return 0
 	}
-	if !seq.Valid {
+	if !seq.Valid || seq.Int64 <= 0 {
 		return 0
 	}
 	return uint64(seq.Int64)
@@ -870,7 +1073,7 @@ func (s *DBSubscriber) undo(ctx context.Context, filter haconnect.UndoFilter, ta
 	}
 	undoChangeSet.Changes = reverseChanges(undoChangeSet.Changes)
 	slices.Reverse(undoChangeSet.Changes)
-	return propagateChangeSet(ctx, undoChangeSet, s.db)
+	return propagateChangeSet(ctx, undoChangeSet, s.DB())
 }
 
 func filterEntityChanges(changes []Change, tableIds map[string][]int64) []Change {
@@ -890,7 +1093,7 @@ func filterEntityChanges(changes []Change, tableIds map[string][]int64) []Change
 }
 
 func reverseChanges(changes []Change) []Change {
-	reversed := make([]Change, 0)
+	reversed := make([]Change, 0, len(changes))
 	for _, change := range changes {
 		if change.Operation == "INSERT" || change.Operation == "DELETE" || change.Operation == "UPDATE" {
 			reversed = append(reversed, change.Reverse())

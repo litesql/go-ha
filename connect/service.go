@@ -12,9 +12,6 @@ import (
 	"sync"
 	"time"
 
-	"connectrpc.com/connect"
-	"google.golang.org/protobuf/types/known/anypb"
-
 	sqlv1 "github.com/litesql/go-ha/api/sql/v1"
 	"github.com/litesql/go-ha/api/sql/v1/sqlv1connect"
 )
@@ -49,15 +46,15 @@ func historyToData(items []HistoryItem) *sqlv1.Data {
 	var data sqlv1.Data
 	data.Columns = []string{"seq", "sql", "timestamp"}
 	for _, item := range items {
-		seq, _ := ToAnypb(item.Seq)
+		seq, _ := ToTypedValue(item.Seq)
 		sqls := make([]string, len(item.SQL))
 		for i, sql := range item.SQL {
 			sqls[i] = strings.TrimSuffix(sql, ";")
 		}
-		sqlListAny, _ := ToAnypb(strings.Join(sqls, ";\n"))
-		timestamp, _ := ToAnypb(time.Unix(0, item.Timestamp))
+		sqlListAny, _ := ToTypedValue(strings.Join(sqls, ";\n"))
+		timestamp, _ := ToTypedValue(time.Unix(0, item.Timestamp))
 		data.Rows = append(data.Rows, &sqlv1.Row{
-			Values: []*anypb.Any{
+			Values: []*sqlv1.TypedValue{
 				seq,
 				sqlListAny,
 				timestamp,
@@ -110,12 +107,13 @@ type execQuerier interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
-func (s *Service) Query(ctx context.Context, stream *connect.BidiStream[sqlv1.QueryRequest, sqlv1.QueryResponse]) error {
+func (s *Service) Query(ctx context.Context, stream sqlv1connect.DatabaseServiceQueryServerStream) error {
 	var (
-		hadb HADB
-		db   *sql.DB
-		conn *sql.Conn
-		tx   *sql.Tx
+		currentID string
+		hadb      HADB
+		db        *sql.DB
+		conn      *sql.Conn
+		tx        *sql.Tx
 	)
 	defer func() {
 		if tx != nil {
@@ -125,10 +123,11 @@ func (s *Service) Query(ctx context.Context, stream *connect.BidiStream[sqlv1.Qu
 			conn.Close()
 		}
 	}()
+QUERY_LOOP:
 	for {
 		req, err := stream.Receive()
 		if err != nil {
-			if err == io.EOF {
+			if errors.Is(err, io.EOF) {
 				return nil
 			}
 			return err
@@ -144,20 +143,25 @@ func (s *Service) Query(ctx context.Context, stream *connect.BidiStream[sqlv1.Qu
 
 		id := req.GetReplicationId()
 		if id == "" {
-			if list := s.ReplicationIDList(); len(list) == 1 {
+			if currentID != "" {
+				id = currentID
+			} else if list := s.ReplicationIDList(); len(list) == 1 {
 				id = list[0]
 			}
 		}
-		var ok bool
-		hadb, ok = s.DBProvider(id)
-		if !ok {
-			err := stream.Send(&sqlv1.QueryResponse{
-				Error: fmt.Sprintf("database provider %q not found. Use 'SET DATABASE = ?;' command to choose between available databases: %v", req.GetReplicationId(), s.ReplicationIDList()),
-			})
-			if err != nil {
-				return err
+		if hadb == nil || id != currentID {
+			resolved, ok := s.DBProvider(id)
+			if !ok {
+				err := stream.Send(&sqlv1.QueryResponse{
+					Error: fmt.Sprintf("database provider %q not found. Use 'SET DATABASE = ?;' command to choose between available databases: %v", req.GetReplicationId(), s.ReplicationIDList()),
+				})
+				if err != nil {
+					return err
+				}
+				continue
 			}
-			continue
+			hadb = resolved
+			currentID = id
 		}
 
 		newdb := hadb.DB()
@@ -392,7 +396,7 @@ func (s *Service) Query(ctx context.Context, stream *connect.BidiStream[sqlv1.Qu
 						if err != nil {
 							return err
 						}
-						continue
+						continue QUERY_LOOP
 					}
 					rowIds = append(rowIds, id)
 				}
@@ -495,7 +499,7 @@ func (s *Service) Query(ctx context.Context, stream *connect.BidiStream[sqlv1.Qu
 			if len(params) > 0 {
 				if params[0].Name != "" {
 					for i, param := range params {
-						args[i] = sql.Named(param.Name, FromAnypb(param.Value))
+						args[i] = sql.Named(param.Name, FromNamedValue(param))
 					}
 				} else {
 					max := int64(len(params))
@@ -507,16 +511,16 @@ func (s *Service) Query(ctx context.Context, stream *connect.BidiStream[sqlv1.Qu
 							if err != nil {
 								return err
 							}
-							continue
+							continue QUERY_LOOP
 						}
-						args[param.Ordinal-1] = FromAnypb(param.Value)
+						args[param.Ordinal-1] = FromNamedValue(param)
 					}
 				}
 			}
 
 			switch req.Type {
 			case sqlv1.QueryType_QUERY_TYPE_EXEC_QUERY:
-				err := s.execQuery(ctx, stream, hadb, ex, sqlQuery, args)
+				err := s.execQuery(ctx, stream, hadb, ex, sqlQuery, args, int(req.GetChunkSize()))
 				if err != nil {
 					return err
 				}
@@ -537,7 +541,7 @@ func (s *Service) Query(ctx context.Context, stream *connect.BidiStream[sqlv1.Qu
 					continue
 				}
 				if expectResultSet {
-					err = s.execQuery(ctx, stream, hadb, ex, sqlQuery, args)
+					err = s.execQuery(ctx, stream, hadb, ex, sqlQuery, args, int(req.GetChunkSize()))
 					if err != nil {
 						return err
 					}
@@ -552,13 +556,24 @@ func (s *Service) Query(ctx context.Context, stream *connect.BidiStream[sqlv1.Qu
 	}
 }
 
-func (s *Service) execQuery(ctx context.Context, stream *connect.BidiStream[sqlv1.QueryRequest, sqlv1.QueryResponse], hadb HADB, ex execQuerier, sqlQuery string, args []any) error {
-	resp := query(ctx, ex, sqlQuery, args...)
-	resp.Txseq = hadb.PubSeq()
-	return stream.Send(resp)
+func (s *Service) execQuery(
+	ctx context.Context,
+	stream sqlv1connect.DatabaseServiceQueryServerStream,
+	hadb HADB,
+	ex execQuerier,
+	sqlQuery string,
+	args []any,
+	chunkSize int,
+) error {
+	if chunkSize <= 0 {
+		resp := query(ctx, ex, sqlQuery, args...)
+		resp.Txseq = hadb.PubSeq()
+		return stream.Send(resp)
+	}
+	return streamQueryChunked(ctx, stream, hadb.PubSeq(), ex, sqlQuery, chunkSize, args...)
 }
 
-func (s *Service) execUpdate(ctx context.Context, stream *connect.BidiStream[sqlv1.QueryRequest, sqlv1.QueryResponse], hadb HADB, ex execQuerier, sqlQuery string, args []any) error {
+func (s *Service) execUpdate(ctx context.Context, stream sqlv1connect.DatabaseServiceQueryServerStream, hadb HADB, ex execQuerier, sqlQuery string, args []any) error {
 	res, err := ex.ExecContext(ctx, sqlQuery, args...)
 	if err != nil {
 		return stream.Send(&sqlv1.QueryResponse{
@@ -574,18 +589,18 @@ func (s *Service) execUpdate(ctx context.Context, stream *connect.BidiStream[sql
 	})
 }
 
-func (s *Service) DataSourceNames(ctx context.Context, req *connect.Request[sqlv1.DataSourceNamesRequest]) (*connect.Response[sqlv1.DataSourceNamesResponse], error) {
-	return connect.NewResponse(&sqlv1.DataSourceNamesResponse{
+func (s *Service) DataSourceNames(ctx context.Context, req *sqlv1.DataSourceNamesRequest) (*sqlv1.DataSourceNamesResponse, error) {
+	return &sqlv1.DataSourceNamesResponse{
 		Dsn: s.DSNList(),
-	}), nil
+	}, nil
 }
 
 const chunkSize = 64 * 1024 // 64KB
 
-func (s *Service) Download(ctx context.Context, req *connect.Request[sqlv1.DownloadRequest], resp *connect.ServerStream[sqlv1.DownloadResponse]) error {
-	db, ok := s.DBProvider(req.Msg.ReplicationId)
+func (s *Service) Download(ctx context.Context, req *sqlv1.DownloadRequest, resp sqlv1connect.DatabaseServiceDownloadServerStream) error {
+	db, ok := s.DBProvider(req.ReplicationId)
 	if !ok {
-		return fmt.Errorf("database with replication id %q not found", req.Msg.ReplicationId)
+		return fmt.Errorf("database with replication id %q not found", req.ReplicationId)
 	}
 
 	err := db.Backup(ctx, &streamWriter{resp: resp})
@@ -597,7 +612,7 @@ func (s *Service) Download(ctx context.Context, req *connect.Request[sqlv1.Downl
 }
 
 type streamWriter struct {
-	resp *connect.ServerStream[sqlv1.DownloadResponse]
+	resp sqlv1connect.DatabaseServiceDownloadServerStream
 }
 
 func (sw *streamWriter) Write(p []byte) (n int, err error) {
@@ -620,10 +635,10 @@ func (sw *streamWriter) Write(p []byte) (n int, err error) {
 	return total, nil
 }
 
-func (s *Service) LatestSnapshot(ctx context.Context, req *connect.Request[sqlv1.LatestSnapshotRequest], resp *connect.ServerStream[sqlv1.LatestSnapshotResponse]) error {
-	db, ok := s.DBProvider(req.Msg.ReplicationId)
+func (s *Service) LatestSnapshot(ctx context.Context, req *sqlv1.LatestSnapshotRequest, resp sqlv1connect.DatabaseServiceLatestSnapshotServerStream) error {
+	db, ok := s.DBProvider(req.ReplicationId)
 	if !ok {
-		return fmt.Errorf("database with replication id %q not found", req.Msg.ReplicationId)
+		return fmt.Errorf("database with replication id %q not found", req.ReplicationId)
 	}
 	_, reader, err := db.LatestSnapshot(ctx)
 	if err != nil {
@@ -654,13 +669,13 @@ func (s *Service) LatestSnapshot(ctx context.Context, req *connect.Request[sqlv1
 	return nil
 }
 
-func (s *Service) ReplicationIDs(ctx context.Context, req *connect.Request[sqlv1.ReplicationIDsRequest]) (*connect.Response[sqlv1.ReplicationIDsResponse], error) {
-	return connect.NewResponse(&sqlv1.ReplicationIDsResponse{
+func (s *Service) ReplicationIDs(ctx context.Context, req *sqlv1.ReplicationIDsRequest) (*sqlv1.ReplicationIDsResponse, error) {
+	return &sqlv1.ReplicationIDsResponse{
 		ReplicationId: s.ReplicationIDList(),
-	}), nil
+	}, nil
 }
 
-func (s *Service) ChangeSet(ctx context.Context, stream *connect.BidiStream[sqlv1.ChangeSetRequest, sqlv1.ChangeSetResponse]) error {
+func (s *Service) ChangeSet(ctx context.Context, stream sqlv1connect.DatabaseServiceChangeSetServerStream) error {
 	var (
 		replicationID string
 		hadb          HADB
@@ -668,7 +683,31 @@ func (s *Service) ChangeSet(ctx context.Context, stream *connect.BidiStream[sqlv
 		conn          *ConnHooksEnabler
 		tx            *sql.Tx
 		transactionID string
+		locked        bool
+		tableEnsured  bool
 	)
+	unlockIfHeld := func() {
+		if locked && hadb != nil {
+			hadb.Mutex().Unlock()
+			locked = false
+		}
+	}
+	lockIfNeeded := func() {
+		if !locked && hadb != nil {
+			hadb.Mutex().Lock()
+			locked = true
+		}
+	}
+	ensureTxTable := func() error {
+		if tableEnsured {
+			return nil
+		}
+		_, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS `+TwoPhaseCommitTransactionTable+` (transaction_id TEXT PRIMARY KEY, state TEXT NOT NULL, updated_at INTEGER)`)
+		if err == nil {
+			tableEnsured = true
+		}
+		return err
+	}
 	defer func() {
 		if tx != nil {
 			tx.Rollback()
@@ -676,11 +715,12 @@ func (s *Service) ChangeSet(ctx context.Context, stream *connect.BidiStream[sqlv
 		if conn != nil {
 			conn.Close()
 		}
+		unlockIfHeld()
 	}()
 	for {
 		req, err := stream.Receive()
 		if err != nil {
-			if err == io.EOF {
+			if errors.Is(err, io.EOF) {
 				return nil
 			}
 			return err
@@ -714,6 +754,7 @@ func (s *Service) ChangeSet(ctx context.Context, stream *connect.BidiStream[sqlv
 			}
 			db = hadb.DB()
 			if db == nil {
+				hadb = nil
 				err := stream.Send(&sqlv1.ChangeSetResponse{
 					Error: fmt.Sprintf("database pool for %q not found", req.GetReplicationId()),
 				})
@@ -722,11 +763,12 @@ func (s *Service) ChangeSet(ctx context.Context, stream *connect.BidiStream[sqlv
 				}
 				continue
 			}
-			hadb.Mutex().Lock()
-			defer hadb.Mutex().Unlock()
 		}
 
 		if req.Type == sqlv1.CangeSetRequestType_CHANGESET_REQUEST_TYPE_STATUS {
+			if err := ensureTxTable(); err != nil {
+				return err
+			}
 			var state string
 			err := db.QueryRowContext(ctx, `SELECT state FROM `+TwoPhaseCommitTransactionTable+` WHERE transaction_id = ?`, req.TransactionId).Scan(&state)
 			if errors.Is(err, sql.ErrNoRows) {
@@ -782,6 +824,14 @@ func (s *Service) ChangeSet(ctx context.Context, stream *connect.BidiStream[sqlv
 				conn.Close()
 				conn = nil
 			}
+			lockIfNeeded()
+			if err := ensureTxTable(); err != nil {
+				unlockIfHeld()
+				if sendErr := stream.Send(&sqlv1.ChangeSetResponse{Error: fmt.Sprintf("prepare: %s", err.Error())}); sendErr != nil {
+					return sendErr
+				}
+				continue
+			}
 			conn, tx, err = worker.Prepare(ctx, db)
 			if err != nil {
 				if tx != nil {
@@ -792,6 +842,7 @@ func (s *Service) ChangeSet(ctx context.Context, stream *connect.BidiStream[sqlv
 					err = errors.Join(err, conn.Close())
 					conn = nil
 				}
+				unlockIfHeld()
 				err := stream.Send(&sqlv1.ChangeSetResponse{
 					Error: fmt.Sprintf("prepare: %s", err.Error()),
 				})
@@ -806,9 +857,18 @@ func (s *Service) ChangeSet(ctx context.Context, stream *connect.BidiStream[sqlv
 				return err
 			}
 		case sqlv1.CangeSetRequestType_CHANGESET_REQUEST_TYPE_COMMIT:
+			lockIfNeeded()
+			if err := ensureTxTable(); err != nil {
+				unlockIfHeld()
+				if sendErr := stream.Send(&sqlv1.ChangeSetResponse{Error: fmt.Sprintf("commit: %s", err.Error())}); sendErr != nil {
+					return sendErr
+				}
+				continue
+			}
 			if tx == nil {
 				var state string
 				if queryErr := db.QueryRowContext(ctx, `SELECT state FROM `+TwoPhaseCommitTransactionTable+` WHERE transaction_id = ?`, req.TransactionId).Scan(&state); queryErr == nil && state == "COMMITTED" {
+					unlockIfHeld()
 					if err := stream.Send(&sqlv1.ChangeSetResponse{TransactionId: req.TransactionId, State: sqlv1.TransactionState_TRANSACTION_STATE_COMMITTED}); err != nil {
 						return err
 					}
@@ -818,10 +878,13 @@ func (s *Service) ChangeSet(ctx context.Context, stream *connect.BidiStream[sqlv
 				if err != nil {
 					if tx != nil {
 						_ = tx.Rollback()
+						tx = nil
 					}
 					if conn != nil {
 						_ = conn.Close()
+						conn = nil
 					}
+					unlockIfHeld()
 					err = stream.Send(&sqlv1.ChangeSetResponse{Error: fmt.Sprintf("commit replay prepare: %s", err)})
 					if err != nil {
 						return err
@@ -837,9 +900,15 @@ func (s *Service) ChangeSet(ctx context.Context, stream *connect.BidiStream[sqlv
 				continue
 			}
 			if tx != nil {
-				_, err = tx.ExecContext(ctx, `UPDATE `+TwoPhaseCommitTransactionTable+` SET state = 'COMMITTED' WHERE transaction_id = ?`, transactionID)
+				nowNs := time.Now().UnixNano()
+				_, err = tx.ExecContext(ctx, `UPDATE `+TwoPhaseCommitTransactionTable+` SET state = 'COMMITTED', updated_at = ? WHERE transaction_id = ?`, nowNs, transactionID)
+				if err != nil && strings.Contains(strings.ToLower(err.Error()), "no such column") {
+					_, err = tx.ExecContext(ctx, `UPDATE `+TwoPhaseCommitTransactionTable+` SET state = 'COMMITTED' WHERE transaction_id = ?`, transactionID)
+				}
 				if err == nil {
 					err = tx.Commit()
+				} else {
+					_ = tx.Rollback()
 				}
 			}
 			tx = nil
@@ -854,6 +923,7 @@ func (s *Service) ChangeSet(ctx context.Context, stream *connect.BidiStream[sqlv
 				err = errors.Join(err, conn.Close())
 				conn = nil
 			}
+			unlockIfHeld()
 			state := sqlv1.TransactionState_TRANSACTION_STATE_COMMITTED
 			if msg != "" {
 				state = sqlv1.TransactionState_TRANSACTION_STATE_UNSPECIFIED
@@ -865,6 +935,7 @@ func (s *Service) ChangeSet(ctx context.Context, stream *connect.BidiStream[sqlv
 			continue
 		case sqlv1.CangeSetRequestType_CHANGESET_REQUEST_TYPE_ABORT:
 			if tx == nil {
+				unlockIfHeld()
 				err := stream.Send(&sqlv1.ChangeSetResponse{
 					Error: "no active transaction",
 				})
@@ -881,6 +952,7 @@ func (s *Service) ChangeSet(ctx context.Context, stream *connect.BidiStream[sqlv
 				conn = nil
 			}
 			transactionID = ""
+			unlockIfHeld()
 			var msg string
 			if err != nil {
 				msg = err.Error()
@@ -891,6 +963,137 @@ func (s *Service) ChangeSet(ctx context.Context, stream *connect.BidiStream[sqlv
 			continue
 		}
 	}
+}
+
+// PruneTwoPhaseTransactions deletes COMMITTED entries from ha_2pc_transactions strictly older than cutoff.
+// PREPARED (in-doubt) transactions are never deleted.
+func PruneTwoPhaseTransactions(ctx context.Context, db *sql.DB, cutoff time.Time) (int64, error) {
+	if db == nil {
+		return 0, errors.New("database is nil")
+	}
+	res, err := db.ExecContext(ctx,
+		`DELETE FROM `+TwoPhaseCommitTransactionTable+` WHERE state = 'COMMITTED' AND updated_at > 0 AND updated_at < ?`,
+		cutoff.UnixNano(),
+	)
+	if err != nil {
+		lower := strings.ToLower(err.Error())
+		if strings.Contains(lower, "no such table") || strings.Contains(lower, "no such column") {
+			return 0, nil
+		}
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func encodeRow(columns []any) (*sqlv1.Row, error) {
+	colCount := len(columns)
+
+	typedVals := make([]*sqlv1.TypedValue, colCount)
+	for i := range colCount {
+		tv, err := ToTypedValue(columns[i])
+		if err != nil {
+			return nil, err
+		}
+		typedVals[i] = tv
+	}
+	return &sqlv1.Row{Values: typedVals}, nil
+}
+
+func streamQueryChunked(
+	ctx context.Context,
+	stream sqlv1connect.DatabaseServiceQueryServerStream,
+	txseq uint64,
+	ex execQuerier,
+	sqlQuery string,
+	chunkSize int,
+	args ...any,
+) error {
+	rows, err := ex.QueryContext(ctx, sqlQuery, args...)
+	if err != nil {
+		return stream.Send(&sqlv1.QueryResponse{
+			Error: err.Error(),
+			Txseq: txseq,
+		})
+	}
+	defer rows.Close()
+
+	colNames, err := rows.Columns()
+	if err != nil {
+		return stream.Send(&sqlv1.QueryResponse{
+			Error: err.Error(),
+			Txseq: txseq,
+		})
+	}
+
+	colCount := len(colNames)
+	columns := make([]any, colCount)
+	columnPointers := make([]any, colCount)
+	for i := range columns {
+		columnPointers[i] = &columns[i]
+	}
+
+	batch := make([]*sqlv1.Row, 0, min(chunkSize, 512))
+	firstChunk := true
+	hasCurrent := rows.Next()
+
+	for hasCurrent {
+		if err := rows.Scan(columnPointers...); err != nil {
+			return stream.Send(&sqlv1.QueryResponse{
+				Error: err.Error(),
+				Txseq: txseq,
+			})
+		}
+		pbRow, err := encodeRow(columns)
+		if err != nil {
+			return stream.Send(&sqlv1.QueryResponse{
+				Error: err.Error(),
+				Txseq: txseq,
+			})
+		}
+		batch = append(batch, pbRow)
+		hasCurrent = rows.Next()
+
+		if len(batch) >= chunkSize || !hasCurrent {
+			if !hasCurrent {
+				if err := rows.Err(); err != nil {
+					return stream.Send(&sqlv1.QueryResponse{
+						Error: err.Error(),
+						Txseq: txseq,
+					})
+				}
+			}
+			data := &sqlv1.Data{Rows: batch}
+			if firstChunk {
+				data.Columns = colNames
+				firstChunk = false
+			}
+			if err := stream.Send(&sqlv1.QueryResponse{
+				ResultSet: data,
+				Txseq:     txseq,
+				HasMore:   hasCurrent,
+			}); err != nil {
+				return err
+			}
+			if hasCurrent {
+				batch = make([]*sqlv1.Row, 0, min(chunkSize, 512))
+			}
+		}
+	}
+
+	if firstChunk {
+		if err := rows.Err(); err != nil {
+			return stream.Send(&sqlv1.QueryResponse{
+				Error: err.Error(),
+				Txseq: txseq,
+			})
+		}
+		return stream.Send(&sqlv1.QueryResponse{
+			ResultSet: &sqlv1.Data{Columns: colNames},
+			Txseq:     txseq,
+			HasMore:   false,
+		})
+	}
+	return nil
 }
 
 func query(ctx context.Context, ex execQuerier, query string, args ...any) *sqlv1.QueryResponse {
@@ -910,8 +1113,9 @@ func query(ctx context.Context, ex execQuerier, query string, args ...any) *sqlv
 		}
 	}
 
-	columns := make([]any, len(data.Columns))
-	columnPointers := make([]any, len(data.Columns))
+	colCount := len(data.Columns)
+	columns := make([]any, colCount)
+	columnPointers := make([]any, colCount)
 	for i := range columns {
 		columnPointers[i] = &columns[i]
 	}
@@ -922,23 +1126,13 @@ func query(ctx context.Context, ex execQuerier, query string, args ...any) *sqlv
 				Error: err.Error(),
 			}
 		}
-		row := make([]*anypb.Any, len(data.Columns))
-		for i, c := range columnPointers {
-			if c == nil {
-				row[i] = nil
-				continue
-			}
-			row[i], err = ToAnypb(*c.(*any))
-			if err != nil {
-				return &sqlv1.QueryResponse{
-					Error: err.Error(),
-				}
+		pbRow, err := encodeRow(columns)
+		if err != nil {
+			return &sqlv1.QueryResponse{
+				Error: err.Error(),
 			}
 		}
-
-		data.Rows = append(data.Rows, &sqlv1.Row{
-			Values: row,
-		})
+		data.Rows = append(data.Rows, pbRow)
 	}
 
 	if err := rows.Err(); err != nil {

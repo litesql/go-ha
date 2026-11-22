@@ -9,7 +9,6 @@ package sqlv1
 import (
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
-	anypb "google.golang.org/protobuf/types/known/anypb"
 	reflect "reflect"
 	sync "sync"
 	unsafe "unsafe"
@@ -74,6 +73,73 @@ func (QueryType) EnumDescriptor() ([]byte, []int) {
 	return file_sql_v1_sql_proto_rawDescGZIP(), []int{0}
 }
 
+type ValueType int32
+
+const (
+	ValueType_VALUE_TYPE_UNSPECIFIED ValueType = 0
+	ValueType_VALUE_TYPE_NULL        ValueType = 1
+	ValueType_VALUE_TYPE_INT64       ValueType = 2
+	ValueType_VALUE_TYPE_UINT64      ValueType = 3
+	ValueType_VALUE_TYPE_DOUBLE      ValueType = 4
+	ValueType_VALUE_TYPE_STRING      ValueType = 5
+	ValueType_VALUE_TYPE_BYTES       ValueType = 6
+	ValueType_VALUE_TYPE_BOOL        ValueType = 7
+	ValueType_VALUE_TYPE_TIMESTAMP   ValueType = 8
+)
+
+// Enum value maps for ValueType.
+var (
+	ValueType_name = map[int32]string{
+		0: "VALUE_TYPE_UNSPECIFIED",
+		1: "VALUE_TYPE_NULL",
+		2: "VALUE_TYPE_INT64",
+		3: "VALUE_TYPE_UINT64",
+		4: "VALUE_TYPE_DOUBLE",
+		5: "VALUE_TYPE_STRING",
+		6: "VALUE_TYPE_BYTES",
+		7: "VALUE_TYPE_BOOL",
+		8: "VALUE_TYPE_TIMESTAMP",
+	}
+	ValueType_value = map[string]int32{
+		"VALUE_TYPE_UNSPECIFIED": 0,
+		"VALUE_TYPE_NULL":        1,
+		"VALUE_TYPE_INT64":       2,
+		"VALUE_TYPE_UINT64":      3,
+		"VALUE_TYPE_DOUBLE":      4,
+		"VALUE_TYPE_STRING":      5,
+		"VALUE_TYPE_BYTES":       6,
+		"VALUE_TYPE_BOOL":        7,
+		"VALUE_TYPE_TIMESTAMP":   8,
+	}
+)
+
+func (x ValueType) Enum() *ValueType {
+	p := new(ValueType)
+	*p = x
+	return p
+}
+
+func (x ValueType) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (ValueType) Descriptor() protoreflect.EnumDescriptor {
+	return file_sql_v1_sql_proto_enumTypes[1].Descriptor()
+}
+
+func (ValueType) Type() protoreflect.EnumType {
+	return &file_sql_v1_sql_proto_enumTypes[1]
+}
+
+func (x ValueType) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use ValueType.Descriptor instead.
+func (ValueType) EnumDescriptor() ([]byte, []int) {
+	return file_sql_v1_sql_proto_rawDescGZIP(), []int{1}
+}
+
 type CangeSetRequestType int32
 
 const (
@@ -113,11 +179,11 @@ func (x CangeSetRequestType) String() string {
 }
 
 func (CangeSetRequestType) Descriptor() protoreflect.EnumDescriptor {
-	return file_sql_v1_sql_proto_enumTypes[1].Descriptor()
+	return file_sql_v1_sql_proto_enumTypes[2].Descriptor()
 }
 
 func (CangeSetRequestType) Type() protoreflect.EnumType {
-	return &file_sql_v1_sql_proto_enumTypes[1]
+	return &file_sql_v1_sql_proto_enumTypes[2]
 }
 
 func (x CangeSetRequestType) Number() protoreflect.EnumNumber {
@@ -126,7 +192,7 @@ func (x CangeSetRequestType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use CangeSetRequestType.Descriptor instead.
 func (CangeSetRequestType) EnumDescriptor() ([]byte, []int) {
-	return file_sql_v1_sql_proto_rawDescGZIP(), []int{1}
+	return file_sql_v1_sql_proto_rawDescGZIP(), []int{2}
 }
 
 type TransactionState int32
@@ -162,11 +228,11 @@ func (x TransactionState) String() string {
 }
 
 func (TransactionState) Descriptor() protoreflect.EnumDescriptor {
-	return file_sql_v1_sql_proto_enumTypes[2].Descriptor()
+	return file_sql_v1_sql_proto_enumTypes[3].Descriptor()
 }
 
 func (TransactionState) Type() protoreflect.EnumType {
-	return &file_sql_v1_sql_proto_enumTypes[2]
+	return &file_sql_v1_sql_proto_enumTypes[3]
 }
 
 func (x TransactionState) Number() protoreflect.EnumNumber {
@@ -175,7 +241,99 @@ func (x TransactionState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use TransactionState.Descriptor instead.
 func (TransactionState) EnumDescriptor() ([]byte, []int) {
-	return file_sql_v1_sql_proto_rawDescGZIP(), []int{2}
+	return file_sql_v1_sql_proto_rawDescGZIP(), []int{3}
+}
+
+type TypedValue struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Type          ValueType              `protobuf:"varint,1,opt,name=type,proto3,enum=sql.v1.ValueType" json:"type,omitempty"`
+	Int64Val      int64                  `protobuf:"varint,2,opt,name=int64_val,json=int64Val,proto3" json:"int64_val,omitempty"`
+	Uint64Val     uint64                 `protobuf:"varint,3,opt,name=uint64_val,json=uint64Val,proto3" json:"uint64_val,omitempty"`
+	DoubleVal     float64                `protobuf:"fixed64,4,opt,name=double_val,json=doubleVal,proto3" json:"double_val,omitempty"`
+	StringVal     string                 `protobuf:"bytes,5,opt,name=string_val,json=stringVal,proto3" json:"string_val,omitempty"`
+	BytesVal      []byte                 `protobuf:"bytes,6,opt,name=bytes_val,json=bytesVal,proto3" json:"bytes_val,omitempty"`
+	BoolVal       bool                   `protobuf:"varint,7,opt,name=bool_val,json=boolVal,proto3" json:"bool_val,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TypedValue) Reset() {
+	*x = TypedValue{}
+	mi := &file_sql_v1_sql_proto_msgTypes[0]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TypedValue) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TypedValue) ProtoMessage() {}
+
+func (x *TypedValue) ProtoReflect() protoreflect.Message {
+	mi := &file_sql_v1_sql_proto_msgTypes[0]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TypedValue.ProtoReflect.Descriptor instead.
+func (*TypedValue) Descriptor() ([]byte, []int) {
+	return file_sql_v1_sql_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *TypedValue) GetType() ValueType {
+	if x != nil {
+		return x.Type
+	}
+	return ValueType_VALUE_TYPE_UNSPECIFIED
+}
+
+func (x *TypedValue) GetInt64Val() int64 {
+	if x != nil {
+		return x.Int64Val
+	}
+	return 0
+}
+
+func (x *TypedValue) GetUint64Val() uint64 {
+	if x != nil {
+		return x.Uint64Val
+	}
+	return 0
+}
+
+func (x *TypedValue) GetDoubleVal() float64 {
+	if x != nil {
+		return x.DoubleVal
+	}
+	return 0
+}
+
+func (x *TypedValue) GetStringVal() string {
+	if x != nil {
+		return x.StringVal
+	}
+	return ""
+}
+
+func (x *TypedValue) GetBytesVal() []byte {
+	if x != nil {
+		return x.BytesVal
+	}
+	return nil
+}
+
+func (x *TypedValue) GetBoolVal() bool {
+	if x != nil {
+		return x.BoolVal
+	}
+	return false
 }
 
 type QueryRequest struct {
@@ -184,13 +342,14 @@ type QueryRequest struct {
 	Sql           string                 `protobuf:"bytes,2,opt,name=sql,proto3" json:"sql,omitempty"`
 	Params        []*NamedValue          `protobuf:"bytes,3,rep,name=params,proto3" json:"params,omitempty"`
 	ReplicationId string                 `protobuf:"bytes,4,opt,name=replication_id,json=replicationId,proto3" json:"replication_id,omitempty"`
+	ChunkSize     uint32                 `protobuf:"varint,5,opt,name=chunk_size,json=chunkSize,proto3" json:"chunk_size,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *QueryRequest) Reset() {
 	*x = QueryRequest{}
-	mi := &file_sql_v1_sql_proto_msgTypes[0]
+	mi := &file_sql_v1_sql_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -202,7 +361,7 @@ func (x *QueryRequest) String() string {
 func (*QueryRequest) ProtoMessage() {}
 
 func (x *QueryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sql_v1_sql_proto_msgTypes[0]
+	mi := &file_sql_v1_sql_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -215,7 +374,7 @@ func (x *QueryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueryRequest.ProtoReflect.Descriptor instead.
 func (*QueryRequest) Descriptor() ([]byte, []int) {
-	return file_sql_v1_sql_proto_rawDescGZIP(), []int{0}
+	return file_sql_v1_sql_proto_rawDescGZIP(), []int{1}
 }
 
 func (x *QueryRequest) GetType() QueryType {
@@ -246,18 +405,25 @@ func (x *QueryRequest) GetReplicationId() string {
 	return ""
 }
 
+func (x *QueryRequest) GetChunkSize() uint32 {
+	if x != nil {
+		return x.ChunkSize
+	}
+	return 0
+}
+
 type NamedValue struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
 	Ordinal       int64                  `protobuf:"varint,2,opt,name=ordinal,proto3" json:"ordinal,omitempty"`
-	Value         *anypb.Any             `protobuf:"bytes,3,opt,name=value,proto3" json:"value,omitempty"`
+	Value         *TypedValue            `protobuf:"bytes,3,opt,name=value,proto3" json:"value,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *NamedValue) Reset() {
 	*x = NamedValue{}
-	mi := &file_sql_v1_sql_proto_msgTypes[1]
+	mi := &file_sql_v1_sql_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -269,7 +435,7 @@ func (x *NamedValue) String() string {
 func (*NamedValue) ProtoMessage() {}
 
 func (x *NamedValue) ProtoReflect() protoreflect.Message {
-	mi := &file_sql_v1_sql_proto_msgTypes[1]
+	mi := &file_sql_v1_sql_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -282,7 +448,7 @@ func (x *NamedValue) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NamedValue.ProtoReflect.Descriptor instead.
 func (*NamedValue) Descriptor() ([]byte, []int) {
-	return file_sql_v1_sql_proto_rawDescGZIP(), []int{1}
+	return file_sql_v1_sql_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *NamedValue) GetName() string {
@@ -299,7 +465,7 @@ func (x *NamedValue) GetOrdinal() int64 {
 	return 0
 }
 
-func (x *NamedValue) GetValue() *anypb.Any {
+func (x *NamedValue) GetValue() *TypedValue {
 	if x != nil {
 		return x.Value
 	}
@@ -313,13 +479,14 @@ type QueryResponse struct {
 	LastInsertId  int64                  `protobuf:"varint,3,opt,name=last_insert_id,json=lastInsertId,proto3" json:"last_insert_id,omitempty"`
 	Txseq         uint64                 `protobuf:"varint,4,opt,name=txseq,proto3" json:"txseq,omitempty"`
 	Error         string                 `protobuf:"bytes,5,opt,name=error,proto3" json:"error,omitempty"`
+	HasMore       bool                   `protobuf:"varint,6,opt,name=has_more,json=hasMore,proto3" json:"has_more,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *QueryResponse) Reset() {
 	*x = QueryResponse{}
-	mi := &file_sql_v1_sql_proto_msgTypes[2]
+	mi := &file_sql_v1_sql_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -331,7 +498,7 @@ func (x *QueryResponse) String() string {
 func (*QueryResponse) ProtoMessage() {}
 
 func (x *QueryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sql_v1_sql_proto_msgTypes[2]
+	mi := &file_sql_v1_sql_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -344,7 +511,7 @@ func (x *QueryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueryResponse.ProtoReflect.Descriptor instead.
 func (*QueryResponse) Descriptor() ([]byte, []int) {
-	return file_sql_v1_sql_proto_rawDescGZIP(), []int{2}
+	return file_sql_v1_sql_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *QueryResponse) GetResultSet() *Data {
@@ -382,6 +549,13 @@ func (x *QueryResponse) GetError() string {
 	return ""
 }
 
+func (x *QueryResponse) GetHasMore() bool {
+	if x != nil {
+		return x.HasMore
+	}
+	return false
+}
+
 type Data struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Columns       []string               `protobuf:"bytes,1,rep,name=columns,proto3" json:"columns,omitempty"`
@@ -392,7 +566,7 @@ type Data struct {
 
 func (x *Data) Reset() {
 	*x = Data{}
-	mi := &file_sql_v1_sql_proto_msgTypes[3]
+	mi := &file_sql_v1_sql_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -404,7 +578,7 @@ func (x *Data) String() string {
 func (*Data) ProtoMessage() {}
 
 func (x *Data) ProtoReflect() protoreflect.Message {
-	mi := &file_sql_v1_sql_proto_msgTypes[3]
+	mi := &file_sql_v1_sql_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -417,7 +591,7 @@ func (x *Data) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Data.ProtoReflect.Descriptor instead.
 func (*Data) Descriptor() ([]byte, []int) {
-	return file_sql_v1_sql_proto_rawDescGZIP(), []int{3}
+	return file_sql_v1_sql_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *Data) GetColumns() []string {
@@ -436,14 +610,14 @@ func (x *Data) GetRows() []*Row {
 
 type Row struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Values        []*anypb.Any           `protobuf:"bytes,1,rep,name=values,proto3" json:"values,omitempty"`
+	Values        []*TypedValue          `protobuf:"bytes,1,rep,name=values,proto3" json:"values,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Row) Reset() {
 	*x = Row{}
-	mi := &file_sql_v1_sql_proto_msgTypes[4]
+	mi := &file_sql_v1_sql_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -455,7 +629,7 @@ func (x *Row) String() string {
 func (*Row) ProtoMessage() {}
 
 func (x *Row) ProtoReflect() protoreflect.Message {
-	mi := &file_sql_v1_sql_proto_msgTypes[4]
+	mi := &file_sql_v1_sql_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -468,10 +642,10 @@ func (x *Row) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Row.ProtoReflect.Descriptor instead.
 func (*Row) Descriptor() ([]byte, []int) {
-	return file_sql_v1_sql_proto_rawDescGZIP(), []int{4}
+	return file_sql_v1_sql_proto_rawDescGZIP(), []int{5}
 }
 
-func (x *Row) GetValues() []*anypb.Any {
+func (x *Row) GetValues() []*TypedValue {
 	if x != nil {
 		return x.Values
 	}
@@ -486,7 +660,7 @@ type DataSourceNamesRequest struct {
 
 func (x *DataSourceNamesRequest) Reset() {
 	*x = DataSourceNamesRequest{}
-	mi := &file_sql_v1_sql_proto_msgTypes[5]
+	mi := &file_sql_v1_sql_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -498,7 +672,7 @@ func (x *DataSourceNamesRequest) String() string {
 func (*DataSourceNamesRequest) ProtoMessage() {}
 
 func (x *DataSourceNamesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sql_v1_sql_proto_msgTypes[5]
+	mi := &file_sql_v1_sql_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -511,7 +685,7 @@ func (x *DataSourceNamesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DataSourceNamesRequest.ProtoReflect.Descriptor instead.
 func (*DataSourceNamesRequest) Descriptor() ([]byte, []int) {
-	return file_sql_v1_sql_proto_rawDescGZIP(), []int{5}
+	return file_sql_v1_sql_proto_rawDescGZIP(), []int{6}
 }
 
 type DataSourceNamesResponse struct {
@@ -523,7 +697,7 @@ type DataSourceNamesResponse struct {
 
 func (x *DataSourceNamesResponse) Reset() {
 	*x = DataSourceNamesResponse{}
-	mi := &file_sql_v1_sql_proto_msgTypes[6]
+	mi := &file_sql_v1_sql_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -535,7 +709,7 @@ func (x *DataSourceNamesResponse) String() string {
 func (*DataSourceNamesResponse) ProtoMessage() {}
 
 func (x *DataSourceNamesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sql_v1_sql_proto_msgTypes[6]
+	mi := &file_sql_v1_sql_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -548,7 +722,7 @@ func (x *DataSourceNamesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DataSourceNamesResponse.ProtoReflect.Descriptor instead.
 func (*DataSourceNamesResponse) Descriptor() ([]byte, []int) {
-	return file_sql_v1_sql_proto_rawDescGZIP(), []int{6}
+	return file_sql_v1_sql_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *DataSourceNamesResponse) GetDsn() []string {
@@ -567,7 +741,7 @@ type DownloadRequest struct {
 
 func (x *DownloadRequest) Reset() {
 	*x = DownloadRequest{}
-	mi := &file_sql_v1_sql_proto_msgTypes[7]
+	mi := &file_sql_v1_sql_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -579,7 +753,7 @@ func (x *DownloadRequest) String() string {
 func (*DownloadRequest) ProtoMessage() {}
 
 func (x *DownloadRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sql_v1_sql_proto_msgTypes[7]
+	mi := &file_sql_v1_sql_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -592,7 +766,7 @@ func (x *DownloadRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DownloadRequest.ProtoReflect.Descriptor instead.
 func (*DownloadRequest) Descriptor() ([]byte, []int) {
-	return file_sql_v1_sql_proto_rawDescGZIP(), []int{7}
+	return file_sql_v1_sql_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *DownloadRequest) GetReplicationId() string {
@@ -611,7 +785,7 @@ type DownloadResponse struct {
 
 func (x *DownloadResponse) Reset() {
 	*x = DownloadResponse{}
-	mi := &file_sql_v1_sql_proto_msgTypes[8]
+	mi := &file_sql_v1_sql_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -623,7 +797,7 @@ func (x *DownloadResponse) String() string {
 func (*DownloadResponse) ProtoMessage() {}
 
 func (x *DownloadResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sql_v1_sql_proto_msgTypes[8]
+	mi := &file_sql_v1_sql_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -636,7 +810,7 @@ func (x *DownloadResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DownloadResponse.ProtoReflect.Descriptor instead.
 func (*DownloadResponse) Descriptor() ([]byte, []int) {
-	return file_sql_v1_sql_proto_rawDescGZIP(), []int{8}
+	return file_sql_v1_sql_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *DownloadResponse) GetData() []byte {
@@ -655,7 +829,7 @@ type LatestSnapshotRequest struct {
 
 func (x *LatestSnapshotRequest) Reset() {
 	*x = LatestSnapshotRequest{}
-	mi := &file_sql_v1_sql_proto_msgTypes[9]
+	mi := &file_sql_v1_sql_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -667,7 +841,7 @@ func (x *LatestSnapshotRequest) String() string {
 func (*LatestSnapshotRequest) ProtoMessage() {}
 
 func (x *LatestSnapshotRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sql_v1_sql_proto_msgTypes[9]
+	mi := &file_sql_v1_sql_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -680,7 +854,7 @@ func (x *LatestSnapshotRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LatestSnapshotRequest.ProtoReflect.Descriptor instead.
 func (*LatestSnapshotRequest) Descriptor() ([]byte, []int) {
-	return file_sql_v1_sql_proto_rawDescGZIP(), []int{9}
+	return file_sql_v1_sql_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *LatestSnapshotRequest) GetReplicationId() string {
@@ -699,7 +873,7 @@ type LatestSnapshotResponse struct {
 
 func (x *LatestSnapshotResponse) Reset() {
 	*x = LatestSnapshotResponse{}
-	mi := &file_sql_v1_sql_proto_msgTypes[10]
+	mi := &file_sql_v1_sql_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -711,7 +885,7 @@ func (x *LatestSnapshotResponse) String() string {
 func (*LatestSnapshotResponse) ProtoMessage() {}
 
 func (x *LatestSnapshotResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sql_v1_sql_proto_msgTypes[10]
+	mi := &file_sql_v1_sql_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -724,7 +898,7 @@ func (x *LatestSnapshotResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LatestSnapshotResponse.ProtoReflect.Descriptor instead.
 func (*LatestSnapshotResponse) Descriptor() ([]byte, []int) {
-	return file_sql_v1_sql_proto_rawDescGZIP(), []int{10}
+	return file_sql_v1_sql_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *LatestSnapshotResponse) GetData() []byte {
@@ -742,7 +916,7 @@ type ReplicationIDsRequest struct {
 
 func (x *ReplicationIDsRequest) Reset() {
 	*x = ReplicationIDsRequest{}
-	mi := &file_sql_v1_sql_proto_msgTypes[11]
+	mi := &file_sql_v1_sql_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -754,7 +928,7 @@ func (x *ReplicationIDsRequest) String() string {
 func (*ReplicationIDsRequest) ProtoMessage() {}
 
 func (x *ReplicationIDsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sql_v1_sql_proto_msgTypes[11]
+	mi := &file_sql_v1_sql_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -767,7 +941,7 @@ func (x *ReplicationIDsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReplicationIDsRequest.ProtoReflect.Descriptor instead.
 func (*ReplicationIDsRequest) Descriptor() ([]byte, []int) {
-	return file_sql_v1_sql_proto_rawDescGZIP(), []int{11}
+	return file_sql_v1_sql_proto_rawDescGZIP(), []int{12}
 }
 
 type ReplicationIDsResponse struct {
@@ -779,7 +953,7 @@ type ReplicationIDsResponse struct {
 
 func (x *ReplicationIDsResponse) Reset() {
 	*x = ReplicationIDsResponse{}
-	mi := &file_sql_v1_sql_proto_msgTypes[12]
+	mi := &file_sql_v1_sql_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -791,7 +965,7 @@ func (x *ReplicationIDsResponse) String() string {
 func (*ReplicationIDsResponse) ProtoMessage() {}
 
 func (x *ReplicationIDsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sql_v1_sql_proto_msgTypes[12]
+	mi := &file_sql_v1_sql_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -804,7 +978,7 @@ func (x *ReplicationIDsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReplicationIDsResponse.ProtoReflect.Descriptor instead.
 func (*ReplicationIDsResponse) Descriptor() ([]byte, []int) {
-	return file_sql_v1_sql_proto_rawDescGZIP(), []int{12}
+	return file_sql_v1_sql_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *ReplicationIDsResponse) GetReplicationId() []string {
@@ -830,7 +1004,7 @@ type ChangeSetRequest struct {
 
 func (x *ChangeSetRequest) Reset() {
 	*x = ChangeSetRequest{}
-	mi := &file_sql_v1_sql_proto_msgTypes[13]
+	mi := &file_sql_v1_sql_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -842,7 +1016,7 @@ func (x *ChangeSetRequest) String() string {
 func (*ChangeSetRequest) ProtoMessage() {}
 
 func (x *ChangeSetRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_sql_v1_sql_proto_msgTypes[13]
+	mi := &file_sql_v1_sql_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -855,7 +1029,7 @@ func (x *ChangeSetRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChangeSetRequest.ProtoReflect.Descriptor instead.
 func (*ChangeSetRequest) Descriptor() ([]byte, []int) {
-	return file_sql_v1_sql_proto_rawDescGZIP(), []int{13}
+	return file_sql_v1_sql_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *ChangeSetRequest) GetId() string {
@@ -925,7 +1099,7 @@ type ChangeSetResponse struct {
 
 func (x *ChangeSetResponse) Reset() {
 	*x = ChangeSetResponse{}
-	mi := &file_sql_v1_sql_proto_msgTypes[14]
+	mi := &file_sql_v1_sql_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -937,7 +1111,7 @@ func (x *ChangeSetResponse) String() string {
 func (*ChangeSetResponse) ProtoMessage() {}
 
 func (x *ChangeSetResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_sql_v1_sql_proto_msgTypes[14]
+	mi := &file_sql_v1_sql_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -950,7 +1124,7 @@ func (x *ChangeSetResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChangeSetResponse.ProtoReflect.Descriptor instead.
 func (*ChangeSetResponse) Descriptor() ([]byte, []int) {
-	return file_sql_v1_sql_proto_rawDescGZIP(), []int{14}
+	return file_sql_v1_sql_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *ChangeSetResponse) GetError() string {
@@ -983,10 +1157,10 @@ type Change struct {
 	Operation     string                 `protobuf:"bytes,5,opt,name=operation,proto3" json:"operation,omitempty"`
 	OldRowid      int64                  `protobuf:"varint,6,opt,name=old_rowid,json=oldRowid,proto3" json:"old_rowid,omitempty"`
 	NewRowid      int64                  `protobuf:"varint,7,opt,name=new_rowid,json=newRowid,proto3" json:"new_rowid,omitempty"`
-	OldValues     []*anypb.Any           `protobuf:"bytes,8,rep,name=old_values,json=oldValues,proto3" json:"old_values,omitempty"`
-	NewValues     []*anypb.Any           `protobuf:"bytes,9,rep,name=new_values,json=newValues,proto3" json:"new_values,omitempty"`
+	OldValues     []*TypedValue          `protobuf:"bytes,8,rep,name=old_values,json=oldValues,proto3" json:"old_values,omitempty"`
+	NewValues     []*TypedValue          `protobuf:"bytes,9,rep,name=new_values,json=newValues,proto3" json:"new_values,omitempty"`
 	Command       string                 `protobuf:"bytes,10,opt,name=command,proto3" json:"command,omitempty"`
-	Args          []*anypb.Any           `protobuf:"bytes,11,rep,name=args,proto3" json:"args,omitempty"`
+	Args          []*TypedValue          `protobuf:"bytes,11,rep,name=args,proto3" json:"args,omitempty"`
 	TsNs          int64                  `protobuf:"varint,12,opt,name=ts_ns,json=tsNs,proto3" json:"ts_ns,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -994,7 +1168,7 @@ type Change struct {
 
 func (x *Change) Reset() {
 	*x = Change{}
-	mi := &file_sql_v1_sql_proto_msgTypes[15]
+	mi := &file_sql_v1_sql_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1006,7 +1180,7 @@ func (x *Change) String() string {
 func (*Change) ProtoMessage() {}
 
 func (x *Change) ProtoReflect() protoreflect.Message {
-	mi := &file_sql_v1_sql_proto_msgTypes[15]
+	mi := &file_sql_v1_sql_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1019,7 +1193,7 @@ func (x *Change) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Change.ProtoReflect.Descriptor instead.
 func (*Change) Descriptor() ([]byte, []int) {
-	return file_sql_v1_sql_proto_rawDescGZIP(), []int{15}
+	return file_sql_v1_sql_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *Change) GetDatabase() string {
@@ -1071,14 +1245,14 @@ func (x *Change) GetNewRowid() int64 {
 	return 0
 }
 
-func (x *Change) GetOldValues() []*anypb.Any {
+func (x *Change) GetOldValues() []*TypedValue {
 	if x != nil {
 		return x.OldValues
 	}
 	return nil
 }
 
-func (x *Change) GetNewValues() []*anypb.Any {
+func (x *Change) GetNewValues() []*TypedValue {
 	if x != nil {
 		return x.NewValues
 	}
@@ -1092,7 +1266,7 @@ func (x *Change) GetCommand() string {
 	return ""
 }
 
-func (x *Change) GetArgs() []*anypb.Any {
+func (x *Change) GetArgs() []*TypedValue {
 	if x != nil {
 		return x.Args
 	}
@@ -1110,29 +1284,44 @@ var File_sql_v1_sql_proto protoreflect.FileDescriptor
 
 const file_sql_v1_sql_proto_rawDesc = "" +
 	"\n" +
-	"\x10sql/v1/sql.proto\x12\x06sql.v1\x1a\x19google/protobuf/any.proto\"\x9a\x01\n" +
+	"\x10sql/v1/sql.proto\x12\x06sql.v1\"\xe5\x01\n" +
+	"\n" +
+	"TypedValue\x12%\n" +
+	"\x04type\x18\x01 \x01(\x0e2\x11.sql.v1.ValueTypeR\x04type\x12\x1b\n" +
+	"\tint64_val\x18\x02 \x01(\x03R\bint64Val\x12\x1d\n" +
+	"\n" +
+	"uint64_val\x18\x03 \x01(\x04R\tuint64Val\x12\x1d\n" +
+	"\n" +
+	"double_val\x18\x04 \x01(\x01R\tdoubleVal\x12\x1d\n" +
+	"\n" +
+	"string_val\x18\x05 \x01(\tR\tstringVal\x12\x1b\n" +
+	"\tbytes_val\x18\x06 \x01(\fR\bbytesVal\x12\x19\n" +
+	"\bbool_val\x18\a \x01(\bR\aboolVal\"\xb9\x01\n" +
 	"\fQueryRequest\x12%\n" +
 	"\x04type\x18\x01 \x01(\x0e2\x11.sql.v1.QueryTypeR\x04type\x12\x10\n" +
 	"\x03sql\x18\x02 \x01(\tR\x03sql\x12*\n" +
 	"\x06params\x18\x03 \x03(\v2\x12.sql.v1.NamedValueR\x06params\x12%\n" +
-	"\x0ereplication_id\x18\x04 \x01(\tR\rreplicationId\"f\n" +
+	"\x0ereplication_id\x18\x04 \x01(\tR\rreplicationId\x12\x1d\n" +
+	"\n" +
+	"chunk_size\x18\x05 \x01(\rR\tchunkSize\"d\n" +
 	"\n" +
 	"NamedValue\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x18\n" +
-	"\aordinal\x18\x02 \x01(\x03R\aordinal\x12*\n" +
-	"\x05value\x18\x03 \x01(\v2\x14.google.protobuf.AnyR\x05value\"\xb3\x01\n" +
+	"\aordinal\x18\x02 \x01(\x03R\aordinal\x12(\n" +
+	"\x05value\x18\x03 \x01(\v2\x12.sql.v1.TypedValueR\x05value\"\xce\x01\n" +
 	"\rQueryResponse\x12+\n" +
 	"\n" +
 	"result_set\x18\x01 \x01(\v2\f.sql.v1.DataR\tresultSet\x12#\n" +
 	"\rrows_affected\x18\x02 \x01(\x03R\frowsAffected\x12$\n" +
 	"\x0elast_insert_id\x18\x03 \x01(\x03R\flastInsertId\x12\x14\n" +
 	"\x05txseq\x18\x04 \x01(\x04R\x05txseq\x12\x14\n" +
-	"\x05error\x18\x05 \x01(\tR\x05error\"A\n" +
+	"\x05error\x18\x05 \x01(\tR\x05error\x12\x19\n" +
+	"\bhas_more\x18\x06 \x01(\bR\ahasMore\"A\n" +
 	"\x04Data\x12\x18\n" +
 	"\acolumns\x18\x01 \x03(\tR\acolumns\x12\x1f\n" +
-	"\x04rows\x18\x02 \x03(\v2\v.sql.v1.RowR\x04rows\"3\n" +
-	"\x03Row\x12,\n" +
-	"\x06values\x18\x01 \x03(\v2\x14.google.protobuf.AnyR\x06values\"\x18\n" +
+	"\x04rows\x18\x02 \x03(\v2\v.sql.v1.RowR\x04rows\"1\n" +
+	"\x03Row\x12*\n" +
+	"\x06values\x18\x01 \x03(\v2\x12.sql.v1.TypedValueR\x06values\"\x18\n" +
 	"\x16DataSourceNamesRequest\"+\n" +
 	"\x17DataSourceNamesResponse\x12\x10\n" +
 	"\x03dsn\x18\x01 \x03(\tR\x03dsn\"8\n" +
@@ -1159,7 +1348,7 @@ const file_sql_v1_sql_proto_rawDesc = "" +
 	"\x11ChangeSetResponse\x12\x14\n" +
 	"\x05error\x18\x01 \x01(\tR\x05error\x12%\n" +
 	"\x0etransaction_id\x18\x02 \x01(\tR\rtransactionId\x12.\n" +
-	"\x05state\x18\x03 \x01(\x0e2\x18.sql.v1.TransactionStateR\x05state\"\x8e\x03\n" +
+	"\x05state\x18\x03 \x01(\x0e2\x18.sql.v1.TransactionStateR\x05state\"\x88\x03\n" +
 	"\x06Change\x12\x1a\n" +
 	"\bdatabase\x18\x01 \x01(\tR\bdatabase\x12\x14\n" +
 	"\x05table\x18\x02 \x01(\tR\x05table\x12\x18\n" +
@@ -1168,20 +1357,30 @@ const file_sql_v1_sql_proto_rawDesc = "" +
 	"pk_columns\x18\x04 \x03(\tR\tpkColumns\x12\x1c\n" +
 	"\toperation\x18\x05 \x01(\tR\toperation\x12\x1b\n" +
 	"\told_rowid\x18\x06 \x01(\x03R\boldRowid\x12\x1b\n" +
-	"\tnew_rowid\x18\a \x01(\x03R\bnewRowid\x123\n" +
+	"\tnew_rowid\x18\a \x01(\x03R\bnewRowid\x121\n" +
 	"\n" +
-	"old_values\x18\b \x03(\v2\x14.google.protobuf.AnyR\toldValues\x123\n" +
+	"old_values\x18\b \x03(\v2\x12.sql.v1.TypedValueR\toldValues\x121\n" +
 	"\n" +
-	"new_values\x18\t \x03(\v2\x14.google.protobuf.AnyR\tnewValues\x12\x18\n" +
+	"new_values\x18\t \x03(\v2\x12.sql.v1.TypedValueR\tnewValues\x12\x18\n" +
 	"\acommand\x18\n" +
-	" \x01(\tR\acommand\x12(\n" +
-	"\x04args\x18\v \x03(\v2\x14.google.protobuf.AnyR\x04args\x12\x13\n" +
+	" \x01(\tR\acommand\x12&\n" +
+	"\x04args\x18\v \x03(\v2\x12.sql.v1.TypedValueR\x04args\x12\x13\n" +
 	"\x05ts_ns\x18\f \x01(\x03R\x04tsNs*s\n" +
 	"\tQueryType\x12\x1a\n" +
 	"\x16QUERY_TYPE_UNSPECIFIED\x10\x00\x12\x1a\n" +
 	"\x16QUERY_TYPE_EXEC_UPDATE\x10\x01\x12\x19\n" +
 	"\x15QUERY_TYPE_EXEC_QUERY\x10\x02\x12\x13\n" +
-	"\x0fQUERY_TYPE_PING\x10\x03*\xc2\x01\n" +
+	"\x0fQUERY_TYPE_PING\x10\x03*\xdc\x01\n" +
+	"\tValueType\x12\x1a\n" +
+	"\x16VALUE_TYPE_UNSPECIFIED\x10\x00\x12\x13\n" +
+	"\x0fVALUE_TYPE_NULL\x10\x01\x12\x14\n" +
+	"\x10VALUE_TYPE_INT64\x10\x02\x12\x15\n" +
+	"\x11VALUE_TYPE_UINT64\x10\x03\x12\x15\n" +
+	"\x11VALUE_TYPE_DOUBLE\x10\x04\x12\x15\n" +
+	"\x11VALUE_TYPE_STRING\x10\x05\x12\x14\n" +
+	"\x10VALUE_TYPE_BYTES\x10\x06\x12\x13\n" +
+	"\x0fVALUE_TYPE_BOOL\x10\a\x12\x18\n" +
+	"\x14VALUE_TYPE_TIMESTAMP\x10\b*\xc2\x01\n" +
 	"\x13CangeSetRequestType\x12\x1f\n" +
 	"\x1bCHANGESET_REQUEST_TYPE_PING\x10\x00\x12\"\n" +
 	"\x1eCHANGESET_REQUEST_TYPE_PREPARE\x10\x01\x12!\n" +
@@ -1212,60 +1411,62 @@ func file_sql_v1_sql_proto_rawDescGZIP() []byte {
 	return file_sql_v1_sql_proto_rawDescData
 }
 
-var file_sql_v1_sql_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_sql_v1_sql_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
+var file_sql_v1_sql_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
+var file_sql_v1_sql_proto_msgTypes = make([]protoimpl.MessageInfo, 17)
 var file_sql_v1_sql_proto_goTypes = []any{
 	(QueryType)(0),                  // 0: sql.v1.QueryType
-	(CangeSetRequestType)(0),        // 1: sql.v1.CangeSetRequestType
-	(TransactionState)(0),           // 2: sql.v1.TransactionState
-	(*QueryRequest)(nil),            // 3: sql.v1.QueryRequest
-	(*NamedValue)(nil),              // 4: sql.v1.NamedValue
-	(*QueryResponse)(nil),           // 5: sql.v1.QueryResponse
-	(*Data)(nil),                    // 6: sql.v1.Data
-	(*Row)(nil),                     // 7: sql.v1.Row
-	(*DataSourceNamesRequest)(nil),  // 8: sql.v1.DataSourceNamesRequest
-	(*DataSourceNamesResponse)(nil), // 9: sql.v1.DataSourceNamesResponse
-	(*DownloadRequest)(nil),         // 10: sql.v1.DownloadRequest
-	(*DownloadResponse)(nil),        // 11: sql.v1.DownloadResponse
-	(*LatestSnapshotRequest)(nil),   // 12: sql.v1.LatestSnapshotRequest
-	(*LatestSnapshotResponse)(nil),  // 13: sql.v1.LatestSnapshotResponse
-	(*ReplicationIDsRequest)(nil),   // 14: sql.v1.ReplicationIDsRequest
-	(*ReplicationIDsResponse)(nil),  // 15: sql.v1.ReplicationIDsResponse
-	(*ChangeSetRequest)(nil),        // 16: sql.v1.ChangeSetRequest
-	(*ChangeSetResponse)(nil),       // 17: sql.v1.ChangeSetResponse
-	(*Change)(nil),                  // 18: sql.v1.Change
-	(*anypb.Any)(nil),               // 19: google.protobuf.Any
+	(ValueType)(0),                  // 1: sql.v1.ValueType
+	(CangeSetRequestType)(0),        // 2: sql.v1.CangeSetRequestType
+	(TransactionState)(0),           // 3: sql.v1.TransactionState
+	(*TypedValue)(nil),              // 4: sql.v1.TypedValue
+	(*QueryRequest)(nil),            // 5: sql.v1.QueryRequest
+	(*NamedValue)(nil),              // 6: sql.v1.NamedValue
+	(*QueryResponse)(nil),           // 7: sql.v1.QueryResponse
+	(*Data)(nil),                    // 8: sql.v1.Data
+	(*Row)(nil),                     // 9: sql.v1.Row
+	(*DataSourceNamesRequest)(nil),  // 10: sql.v1.DataSourceNamesRequest
+	(*DataSourceNamesResponse)(nil), // 11: sql.v1.DataSourceNamesResponse
+	(*DownloadRequest)(nil),         // 12: sql.v1.DownloadRequest
+	(*DownloadResponse)(nil),        // 13: sql.v1.DownloadResponse
+	(*LatestSnapshotRequest)(nil),   // 14: sql.v1.LatestSnapshotRequest
+	(*LatestSnapshotResponse)(nil),  // 15: sql.v1.LatestSnapshotResponse
+	(*ReplicationIDsRequest)(nil),   // 16: sql.v1.ReplicationIDsRequest
+	(*ReplicationIDsResponse)(nil),  // 17: sql.v1.ReplicationIDsResponse
+	(*ChangeSetRequest)(nil),        // 18: sql.v1.ChangeSetRequest
+	(*ChangeSetResponse)(nil),       // 19: sql.v1.ChangeSetResponse
+	(*Change)(nil),                  // 20: sql.v1.Change
 }
 var file_sql_v1_sql_proto_depIdxs = []int32{
-	0,  // 0: sql.v1.QueryRequest.type:type_name -> sql.v1.QueryType
-	4,  // 1: sql.v1.QueryRequest.params:type_name -> sql.v1.NamedValue
-	19, // 2: sql.v1.NamedValue.value:type_name -> google.protobuf.Any
-	6,  // 3: sql.v1.QueryResponse.result_set:type_name -> sql.v1.Data
-	7,  // 4: sql.v1.Data.rows:type_name -> sql.v1.Row
-	19, // 5: sql.v1.Row.values:type_name -> google.protobuf.Any
-	1,  // 6: sql.v1.ChangeSetRequest.type:type_name -> sql.v1.CangeSetRequestType
-	18, // 7: sql.v1.ChangeSetRequest.changes:type_name -> sql.v1.Change
-	2,  // 8: sql.v1.ChangeSetResponse.state:type_name -> sql.v1.TransactionState
-	19, // 9: sql.v1.Change.old_values:type_name -> google.protobuf.Any
-	19, // 10: sql.v1.Change.new_values:type_name -> google.protobuf.Any
-	19, // 11: sql.v1.Change.args:type_name -> google.protobuf.Any
-	3,  // 12: sql.v1.DatabaseService.Query:input_type -> sql.v1.QueryRequest
-	8,  // 13: sql.v1.DatabaseService.DataSourceNames:input_type -> sql.v1.DataSourceNamesRequest
-	10, // 14: sql.v1.DatabaseService.Download:input_type -> sql.v1.DownloadRequest
-	12, // 15: sql.v1.DatabaseService.LatestSnapshot:input_type -> sql.v1.LatestSnapshotRequest
-	14, // 16: sql.v1.DatabaseService.ReplicationIDs:input_type -> sql.v1.ReplicationIDsRequest
-	16, // 17: sql.v1.DatabaseService.ChangeSet:input_type -> sql.v1.ChangeSetRequest
-	5,  // 18: sql.v1.DatabaseService.Query:output_type -> sql.v1.QueryResponse
-	9,  // 19: sql.v1.DatabaseService.DataSourceNames:output_type -> sql.v1.DataSourceNamesResponse
-	11, // 20: sql.v1.DatabaseService.Download:output_type -> sql.v1.DownloadResponse
-	13, // 21: sql.v1.DatabaseService.LatestSnapshot:output_type -> sql.v1.LatestSnapshotResponse
-	15, // 22: sql.v1.DatabaseService.ReplicationIDs:output_type -> sql.v1.ReplicationIDsResponse
-	17, // 23: sql.v1.DatabaseService.ChangeSet:output_type -> sql.v1.ChangeSetResponse
-	18, // [18:24] is the sub-list for method output_type
-	12, // [12:18] is the sub-list for method input_type
-	12, // [12:12] is the sub-list for extension type_name
-	12, // [12:12] is the sub-list for extension extendee
-	0,  // [0:12] is the sub-list for field type_name
+	1,  // 0: sql.v1.TypedValue.type:type_name -> sql.v1.ValueType
+	0,  // 1: sql.v1.QueryRequest.type:type_name -> sql.v1.QueryType
+	6,  // 2: sql.v1.QueryRequest.params:type_name -> sql.v1.NamedValue
+	4,  // 3: sql.v1.NamedValue.value:type_name -> sql.v1.TypedValue
+	8,  // 4: sql.v1.QueryResponse.result_set:type_name -> sql.v1.Data
+	9,  // 5: sql.v1.Data.rows:type_name -> sql.v1.Row
+	4,  // 6: sql.v1.Row.values:type_name -> sql.v1.TypedValue
+	2,  // 7: sql.v1.ChangeSetRequest.type:type_name -> sql.v1.CangeSetRequestType
+	20, // 8: sql.v1.ChangeSetRequest.changes:type_name -> sql.v1.Change
+	3,  // 9: sql.v1.ChangeSetResponse.state:type_name -> sql.v1.TransactionState
+	4,  // 10: sql.v1.Change.old_values:type_name -> sql.v1.TypedValue
+	4,  // 11: sql.v1.Change.new_values:type_name -> sql.v1.TypedValue
+	4,  // 12: sql.v1.Change.args:type_name -> sql.v1.TypedValue
+	5,  // 13: sql.v1.DatabaseService.Query:input_type -> sql.v1.QueryRequest
+	10, // 14: sql.v1.DatabaseService.DataSourceNames:input_type -> sql.v1.DataSourceNamesRequest
+	12, // 15: sql.v1.DatabaseService.Download:input_type -> sql.v1.DownloadRequest
+	14, // 16: sql.v1.DatabaseService.LatestSnapshot:input_type -> sql.v1.LatestSnapshotRequest
+	16, // 17: sql.v1.DatabaseService.ReplicationIDs:input_type -> sql.v1.ReplicationIDsRequest
+	18, // 18: sql.v1.DatabaseService.ChangeSet:input_type -> sql.v1.ChangeSetRequest
+	7,  // 19: sql.v1.DatabaseService.Query:output_type -> sql.v1.QueryResponse
+	11, // 20: sql.v1.DatabaseService.DataSourceNames:output_type -> sql.v1.DataSourceNamesResponse
+	13, // 21: sql.v1.DatabaseService.Download:output_type -> sql.v1.DownloadResponse
+	15, // 22: sql.v1.DatabaseService.LatestSnapshot:output_type -> sql.v1.LatestSnapshotResponse
+	17, // 23: sql.v1.DatabaseService.ReplicationIDs:output_type -> sql.v1.ReplicationIDsResponse
+	19, // 24: sql.v1.DatabaseService.ChangeSet:output_type -> sql.v1.ChangeSetResponse
+	19, // [19:25] is the sub-list for method output_type
+	13, // [13:19] is the sub-list for method input_type
+	13, // [13:13] is the sub-list for extension type_name
+	13, // [13:13] is the sub-list for extension extendee
+	0,  // [0:13] is the sub-list for field type_name
 }
 
 func init() { file_sql_v1_sql_proto_init() }
@@ -1278,8 +1479,8 @@ func file_sql_v1_sql_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_sql_v1_sql_proto_rawDesc), len(file_sql_v1_sql_proto_rawDesc)),
-			NumEnums:      3,
-			NumMessages:   16,
+			NumEnums:      4,
+			NumMessages:   17,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

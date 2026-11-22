@@ -5,249 +5,446 @@
 package sqlv1connect
 
 import (
-	connect "connectrpc.com/connect"
+	connect "connectrpc.com/connect/v2"
 	context "context"
-	errors "errors"
 	v1 "github.com/litesql/go-ha/api/sql/v1"
-	http "net/http"
-	strings "strings"
+	sync "sync"
 )
-
-// This is a compile-time assertion to ensure that this generated file and the connect package are
-// compatible. If you get a compiler error that this constant is not defined, this code was
-// generated with a version of connect newer than the one compiled into your binary. You can fix the
-// problem by either regenerating this code with an older version of connect or updating the connect
-// version compiled into your binary.
-const _ = connect.IsAtLeastVersion1_13_0
 
 const (
 	// DatabaseServiceName is the fully-qualified name of the DatabaseService service.
 	DatabaseServiceName = "sql.v1.DatabaseService"
 )
 
-// These constants are the fully-qualified names of the RPCs defined in this package. They're
-// exposed at runtime as Spec.Procedure and as the final two segments of the HTTP route.
+// These constants are the procedure names of the RPCs defined in this package. They're exposed at
+// runtime as Spec.Procedure and as the final two segments of the HTTP route.
 //
 // Note that these are different from the fully-qualified method names used by
 // google.golang.org/protobuf/reflect/protoreflect. To convert from these constants to
 // reflection-formatted method names, remove the leading slash and convert the remaining slash to a
 // period.
 const (
-	// DatabaseServiceQueryProcedure is the fully-qualified name of the DatabaseService's Query RPC.
+	// DatabaseServiceQueryProcedure is the procedure name of the DatabaseService's Query RPC.
 	DatabaseServiceQueryProcedure = "/sql.v1.DatabaseService/Query"
-	// DatabaseServiceDataSourceNamesProcedure is the fully-qualified name of the DatabaseService's
+	// DatabaseServiceDataSourceNamesProcedure is the procedure name of the DatabaseService's
 	// DataSourceNames RPC.
 	DatabaseServiceDataSourceNamesProcedure = "/sql.v1.DatabaseService/DataSourceNames"
-	// DatabaseServiceDownloadProcedure is the fully-qualified name of the DatabaseService's Download
-	// RPC.
+	// DatabaseServiceDownloadProcedure is the procedure name of the DatabaseService's Download RPC.
 	DatabaseServiceDownloadProcedure = "/sql.v1.DatabaseService/Download"
-	// DatabaseServiceLatestSnapshotProcedure is the fully-qualified name of the DatabaseService's
+	// DatabaseServiceLatestSnapshotProcedure is the procedure name of the DatabaseService's
 	// LatestSnapshot RPC.
 	DatabaseServiceLatestSnapshotProcedure = "/sql.v1.DatabaseService/LatestSnapshot"
-	// DatabaseServiceReplicationIDsProcedure is the fully-qualified name of the DatabaseService's
+	// DatabaseServiceReplicationIDsProcedure is the procedure name of the DatabaseService's
 	// ReplicationIDs RPC.
 	DatabaseServiceReplicationIDsProcedure = "/sql.v1.DatabaseService/ReplicationIDs"
-	// DatabaseServiceChangeSetProcedure is the fully-qualified name of the DatabaseService's ChangeSet
-	// RPC.
+	// DatabaseServiceChangeSetProcedure is the procedure name of the DatabaseService's ChangeSet RPC.
 	DatabaseServiceChangeSetProcedure = "/sql.v1.DatabaseService/ChangeSet"
+)
+
+var (
+	databaseServiceQuerySpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeBidi,
+			Schema:     v1.File_sql_v1_sql_proto.Services().ByName("DatabaseService").Methods().ByName("Query"),
+			Procedure:  DatabaseServiceQueryProcedure,
+		}
+	})
+	databaseServiceDataSourceNamesSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_sql_v1_sql_proto.Services().ByName("DatabaseService").Methods().ByName("DataSourceNames"),
+			Procedure:  DatabaseServiceDataSourceNamesProcedure,
+		}
+	})
+	databaseServiceDownloadSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeServer,
+			Schema:     v1.File_sql_v1_sql_proto.Services().ByName("DatabaseService").Methods().ByName("Download"),
+			Procedure:  DatabaseServiceDownloadProcedure,
+		}
+	})
+	databaseServiceLatestSnapshotSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeServer,
+			Schema:     v1.File_sql_v1_sql_proto.Services().ByName("DatabaseService").Methods().ByName("LatestSnapshot"),
+			Procedure:  DatabaseServiceLatestSnapshotProcedure,
+		}
+	})
+	databaseServiceReplicationIDsSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_sql_v1_sql_proto.Services().ByName("DatabaseService").Methods().ByName("ReplicationIDs"),
+			Procedure:  DatabaseServiceReplicationIDsProcedure,
+		}
+	})
+	databaseServiceChangeSetSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeBidi,
+			Schema:     v1.File_sql_v1_sql_proto.Services().ByName("DatabaseService").Methods().ByName("ChangeSet"),
+			Procedure:  DatabaseServiceChangeSetProcedure,
+		}
+	})
 )
 
 // DatabaseServiceClient is a client for the sql.v1.DatabaseService service.
 type DatabaseServiceClient interface {
-	Query(context.Context) *connect.BidiStreamForClient[v1.QueryRequest, v1.QueryResponse]
-	DataSourceNames(context.Context, *connect.Request[v1.DataSourceNamesRequest]) (*connect.Response[v1.DataSourceNamesResponse], error)
-	Download(context.Context, *connect.Request[v1.DownloadRequest]) (*connect.ServerStreamForClient[v1.DownloadResponse], error)
-	LatestSnapshot(context.Context, *connect.Request[v1.LatestSnapshotRequest]) (*connect.ServerStreamForClient[v1.LatestSnapshotResponse], error)
-	ReplicationIDs(context.Context, *connect.Request[v1.ReplicationIDsRequest]) (*connect.Response[v1.ReplicationIDsResponse], error)
-	ChangeSet(context.Context) *connect.BidiStreamForClient[v1.ChangeSetRequest, v1.ChangeSetResponse]
+	Query(context.Context) (DatabaseServiceQueryClientStream, error)
+	DataSourceNames(context.Context, *v1.DataSourceNamesRequest) (*v1.DataSourceNamesResponse, error)
+	Download(context.Context, *v1.DownloadRequest) (DatabaseServiceDownloadClientStream, error)
+	LatestSnapshot(context.Context, *v1.LatestSnapshotRequest) (DatabaseServiceLatestSnapshotClientStream, error)
+	ReplicationIDs(context.Context, *v1.ReplicationIDsRequest) (*v1.ReplicationIDsResponse, error)
+	ChangeSet(context.Context) (DatabaseServiceChangeSetClientStream, error)
 }
 
-// NewDatabaseServiceClient constructs a client for the sql.v1.DatabaseService service. By default,
-// it uses the Connect protocol with the binary Protobuf Codec, asks for gzipped responses, and
-// sends uncompressed requests. To use the gRPC or gRPC-Web protocols, supply the connect.WithGRPC()
-// or connect.WithGRPCWeb() options.
-//
-// The URL supplied here should be the base URL for the Connect or gRPC server (for example,
-// http://api.acme.com or https://acme.com/grpc).
-func NewDatabaseServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...connect.ClientOption) DatabaseServiceClient {
-	baseURL = strings.TrimRight(baseURL, "/")
-	databaseServiceMethods := v1.File_sql_v1_sql_proto.Services().ByName("DatabaseService").Methods()
-	return &databaseServiceClient{
-		query: connect.NewClient[v1.QueryRequest, v1.QueryResponse](
-			httpClient,
-			baseURL+DatabaseServiceQueryProcedure,
-			connect.WithSchema(databaseServiceMethods.ByName("Query")),
-			connect.WithClientOptions(opts...),
-		),
-		dataSourceNames: connect.NewClient[v1.DataSourceNamesRequest, v1.DataSourceNamesResponse](
-			httpClient,
-			baseURL+DatabaseServiceDataSourceNamesProcedure,
-			connect.WithSchema(databaseServiceMethods.ByName("DataSourceNames")),
-			connect.WithClientOptions(opts...),
-		),
-		download: connect.NewClient[v1.DownloadRequest, v1.DownloadResponse](
-			httpClient,
-			baseURL+DatabaseServiceDownloadProcedure,
-			connect.WithSchema(databaseServiceMethods.ByName("Download")),
-			connect.WithClientOptions(opts...),
-		),
-		latestSnapshot: connect.NewClient[v1.LatestSnapshotRequest, v1.LatestSnapshotResponse](
-			httpClient,
-			baseURL+DatabaseServiceLatestSnapshotProcedure,
-			connect.WithSchema(databaseServiceMethods.ByName("LatestSnapshot")),
-			connect.WithClientOptions(opts...),
-		),
-		replicationIDs: connect.NewClient[v1.ReplicationIDsRequest, v1.ReplicationIDsResponse](
-			httpClient,
-			baseURL+DatabaseServiceReplicationIDsProcedure,
-			connect.WithSchema(databaseServiceMethods.ByName("ReplicationIDs")),
-			connect.WithClientOptions(opts...),
-		),
-		changeSet: connect.NewClient[v1.ChangeSetRequest, v1.ChangeSetResponse](
-			httpClient,
-			baseURL+DatabaseServiceChangeSetProcedure,
-			connect.WithSchema(databaseServiceMethods.ByName("ChangeSet")),
-			connect.WithClientOptions(opts...),
-		),
+// NewDatabaseServiceClient constructs a client for the sql.v1.DatabaseService service. Multiple
+// service clients may share a single connect.Client.
+func NewDatabaseServiceClient(client *connect.Client) DatabaseServiceClient {
+	return &databaseServiceClient{client: client}
+}
+
+// DatabaseServiceQueryClientStream is the client stream for the DatabaseService's Query RPC.
+type DatabaseServiceQueryClientStream struct {
+	stream connect.ClientStream
+}
+
+// SendHeaders opens the stream and flushes the request headers without a message. The first Send or
+// Receive does this implicitly.
+func (s DatabaseServiceQueryClientStream) SendHeaders() error {
+	return s.stream.SendHeaders()
+}
+
+// Send sends a request message to the server.
+func (s DatabaseServiceQueryClientStream) Send(req *v1.QueryRequest) error {
+	return s.stream.Send(req)
+}
+
+// CloseSend closes the request side of the stream.
+func (s DatabaseServiceQueryClientStream) CloseSend() error {
+	return s.stream.CloseSend()
+}
+
+// Receive returns the next response message from the server.
+func (s DatabaseServiceQueryClientStream) Receive() (*v1.QueryResponse, error) {
+	var res v1.QueryResponse
+	if err := s.stream.Receive(&res); err != nil {
+		return nil, err
 	}
+	return &res, nil
 }
 
-// databaseServiceClient implements DatabaseServiceClient.
-type databaseServiceClient struct {
-	query           *connect.Client[v1.QueryRequest, v1.QueryResponse]
-	dataSourceNames *connect.Client[v1.DataSourceNamesRequest, v1.DataSourceNamesResponse]
-	download        *connect.Client[v1.DownloadRequest, v1.DownloadResponse]
-	latestSnapshot  *connect.Client[v1.LatestSnapshotRequest, v1.LatestSnapshotResponse]
-	replicationIDs  *connect.Client[v1.ReplicationIDsRequest, v1.ReplicationIDsResponse]
-	changeSet       *connect.Client[v1.ChangeSetRequest, v1.ChangeSetResponse]
+// Close releases the stream's resources. It is idempotent and is typically deferred to clean up a
+// stream abandoned before io.EOF.
+func (s DatabaseServiceQueryClientStream) Close() error {
+	return s.stream.Close()
 }
 
-// Query calls sql.v1.DatabaseService.Query.
-func (c *databaseServiceClient) Query(ctx context.Context) *connect.BidiStreamForClient[v1.QueryRequest, v1.QueryResponse] {
-	return c.query.CallBidiStream(ctx)
+// DatabaseServiceDownloadClientStream is the client stream for the DatabaseService's Download RPC.
+type DatabaseServiceDownloadClientStream struct {
+	stream connect.ClientStream
 }
 
-// DataSourceNames calls sql.v1.DatabaseService.DataSourceNames.
-func (c *databaseServiceClient) DataSourceNames(ctx context.Context, req *connect.Request[v1.DataSourceNamesRequest]) (*connect.Response[v1.DataSourceNamesResponse], error) {
-	return c.dataSourceNames.CallUnary(ctx, req)
+// Receive returns the next response message from the server.
+func (s DatabaseServiceDownloadClientStream) Receive() (*v1.DownloadResponse, error) {
+	var res v1.DownloadResponse
+	if err := s.stream.Receive(&res); err != nil {
+		return nil, err
+	}
+	return &res, nil
 }
 
-// Download calls sql.v1.DatabaseService.Download.
-func (c *databaseServiceClient) Download(ctx context.Context, req *connect.Request[v1.DownloadRequest]) (*connect.ServerStreamForClient[v1.DownloadResponse], error) {
-	return c.download.CallServerStream(ctx, req)
+// Close releases the stream's resources. It is idempotent and is typically deferred to clean up a
+// stream abandoned before io.EOF.
+func (s DatabaseServiceDownloadClientStream) Close() error {
+	return s.stream.Close()
 }
 
-// LatestSnapshot calls sql.v1.DatabaseService.LatestSnapshot.
-func (c *databaseServiceClient) LatestSnapshot(ctx context.Context, req *connect.Request[v1.LatestSnapshotRequest]) (*connect.ServerStreamForClient[v1.LatestSnapshotResponse], error) {
-	return c.latestSnapshot.CallServerStream(ctx, req)
+// DatabaseServiceLatestSnapshotClientStream is the client stream for the DatabaseService's
+// LatestSnapshot RPC.
+type DatabaseServiceLatestSnapshotClientStream struct {
+	stream connect.ClientStream
 }
 
-// ReplicationIDs calls sql.v1.DatabaseService.ReplicationIDs.
-func (c *databaseServiceClient) ReplicationIDs(ctx context.Context, req *connect.Request[v1.ReplicationIDsRequest]) (*connect.Response[v1.ReplicationIDsResponse], error) {
-	return c.replicationIDs.CallUnary(ctx, req)
+// Receive returns the next response message from the server.
+func (s DatabaseServiceLatestSnapshotClientStream) Receive() (*v1.LatestSnapshotResponse, error) {
+	var res v1.LatestSnapshotResponse
+	if err := s.stream.Receive(&res); err != nil {
+		return nil, err
+	}
+	return &res, nil
 }
 
-// ChangeSet calls sql.v1.DatabaseService.ChangeSet.
-func (c *databaseServiceClient) ChangeSet(ctx context.Context) *connect.BidiStreamForClient[v1.ChangeSetRequest, v1.ChangeSetResponse] {
-	return c.changeSet.CallBidiStream(ctx)
+// Close releases the stream's resources. It is idempotent and is typically deferred to clean up a
+// stream abandoned before io.EOF.
+func (s DatabaseServiceLatestSnapshotClientStream) Close() error {
+	return s.stream.Close()
+}
+
+// DatabaseServiceChangeSetClientStream is the client stream for the DatabaseService's ChangeSet
+// RPC.
+type DatabaseServiceChangeSetClientStream struct {
+	stream connect.ClientStream
+}
+
+// SendHeaders opens the stream and flushes the request headers without a message. The first Send or
+// Receive does this implicitly.
+func (s DatabaseServiceChangeSetClientStream) SendHeaders() error {
+	return s.stream.SendHeaders()
+}
+
+// Send sends a request message to the server.
+func (s DatabaseServiceChangeSetClientStream) Send(req *v1.ChangeSetRequest) error {
+	return s.stream.Send(req)
+}
+
+// CloseSend closes the request side of the stream.
+func (s DatabaseServiceChangeSetClientStream) CloseSend() error {
+	return s.stream.CloseSend()
+}
+
+// Receive returns the next response message from the server.
+func (s DatabaseServiceChangeSetClientStream) Receive() (*v1.ChangeSetResponse, error) {
+	var res v1.ChangeSetResponse
+	if err := s.stream.Receive(&res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// Close releases the stream's resources. It is idempotent and is typically deferred to clean up a
+// stream abandoned before io.EOF.
+func (s DatabaseServiceChangeSetClientStream) Close() error {
+	return s.stream.Close()
 }
 
 // DatabaseServiceHandler is an implementation of the sql.v1.DatabaseService service.
 type DatabaseServiceHandler interface {
-	Query(context.Context, *connect.BidiStream[v1.QueryRequest, v1.QueryResponse]) error
-	DataSourceNames(context.Context, *connect.Request[v1.DataSourceNamesRequest]) (*connect.Response[v1.DataSourceNamesResponse], error)
-	Download(context.Context, *connect.Request[v1.DownloadRequest], *connect.ServerStream[v1.DownloadResponse]) error
-	LatestSnapshot(context.Context, *connect.Request[v1.LatestSnapshotRequest], *connect.ServerStream[v1.LatestSnapshotResponse]) error
-	ReplicationIDs(context.Context, *connect.Request[v1.ReplicationIDsRequest]) (*connect.Response[v1.ReplicationIDsResponse], error)
-	ChangeSet(context.Context, *connect.BidiStream[v1.ChangeSetRequest, v1.ChangeSetResponse]) error
+	Query(context.Context, DatabaseServiceQueryServerStream) error
+	DataSourceNames(context.Context, *v1.DataSourceNamesRequest) (*v1.DataSourceNamesResponse, error)
+	Download(context.Context, *v1.DownloadRequest, DatabaseServiceDownloadServerStream) error
+	LatestSnapshot(context.Context, *v1.LatestSnapshotRequest, DatabaseServiceLatestSnapshotServerStream) error
+	ReplicationIDs(context.Context, *v1.ReplicationIDsRequest) (*v1.ReplicationIDsResponse, error)
+	ChangeSet(context.Context, DatabaseServiceChangeSetServerStream) error
 }
 
-// NewDatabaseServiceHandler builds an HTTP handler from the service implementation. It returns the
-// path on which to mount the handler and the handler itself.
-//
-// By default, handlers support the Connect, gRPC, and gRPC-Web protocols with the binary Protobuf
-// and JSON codecs. They also support gzip compression.
-func NewDatabaseServiceHandler(svc DatabaseServiceHandler, opts ...connect.HandlerOption) (string, http.Handler) {
-	databaseServiceMethods := v1.File_sql_v1_sql_proto.Services().ByName("DatabaseService").Methods()
-	databaseServiceQueryHandler := connect.NewBidiStreamHandler(
-		DatabaseServiceQueryProcedure,
-		svc.Query,
-		connect.WithSchema(databaseServiceMethods.ByName("Query")),
-		connect.WithHandlerOptions(opts...),
+// RegisterDatabaseServiceHandler registers svc as the sql.v1.DatabaseService implementation on
+// server.
+func RegisterDatabaseServiceHandler(server *connect.Server, svc DatabaseServiceHandler) {
+	adapter := databaseServiceHandler{svc: svc}
+	server.Register(
+		connect.Method{Spec: databaseServiceQuerySpec(), Handler: adapter.query},
+		connect.Method{Spec: databaseServiceDataSourceNamesSpec(), Handler: adapter.dataSourceNames},
+		connect.Method{Spec: databaseServiceDownloadSpec(), Handler: adapter.download},
+		connect.Method{Spec: databaseServiceLatestSnapshotSpec(), Handler: adapter.latestSnapshot},
+		connect.Method{Spec: databaseServiceReplicationIDsSpec(), Handler: adapter.replicationIDs},
+		connect.Method{Spec: databaseServiceChangeSetSpec(), Handler: adapter.changeSet},
 	)
-	databaseServiceDataSourceNamesHandler := connect.NewUnaryHandler(
-		DatabaseServiceDataSourceNamesProcedure,
-		svc.DataSourceNames,
-		connect.WithSchema(databaseServiceMethods.ByName("DataSourceNames")),
-		connect.WithHandlerOptions(opts...),
-	)
-	databaseServiceDownloadHandler := connect.NewServerStreamHandler(
-		DatabaseServiceDownloadProcedure,
-		svc.Download,
-		connect.WithSchema(databaseServiceMethods.ByName("Download")),
-		connect.WithHandlerOptions(opts...),
-	)
-	databaseServiceLatestSnapshotHandler := connect.NewServerStreamHandler(
-		DatabaseServiceLatestSnapshotProcedure,
-		svc.LatestSnapshot,
-		connect.WithSchema(databaseServiceMethods.ByName("LatestSnapshot")),
-		connect.WithHandlerOptions(opts...),
-	)
-	databaseServiceReplicationIDsHandler := connect.NewUnaryHandler(
-		DatabaseServiceReplicationIDsProcedure,
-		svc.ReplicationIDs,
-		connect.WithSchema(databaseServiceMethods.ByName("ReplicationIDs")),
-		connect.WithHandlerOptions(opts...),
-	)
-	databaseServiceChangeSetHandler := connect.NewBidiStreamHandler(
-		DatabaseServiceChangeSetProcedure,
-		svc.ChangeSet,
-		connect.WithSchema(databaseServiceMethods.ByName("ChangeSet")),
-		connect.WithHandlerOptions(opts...),
-	)
-	return "/sql.v1.DatabaseService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case DatabaseServiceQueryProcedure:
-			databaseServiceQueryHandler.ServeHTTP(w, r)
-		case DatabaseServiceDataSourceNamesProcedure:
-			databaseServiceDataSourceNamesHandler.ServeHTTP(w, r)
-		case DatabaseServiceDownloadProcedure:
-			databaseServiceDownloadHandler.ServeHTTP(w, r)
-		case DatabaseServiceLatestSnapshotProcedure:
-			databaseServiceLatestSnapshotHandler.ServeHTTP(w, r)
-		case DatabaseServiceReplicationIDsProcedure:
-			databaseServiceReplicationIDsHandler.ServeHTTP(w, r)
-		case DatabaseServiceChangeSetProcedure:
-			databaseServiceChangeSetHandler.ServeHTTP(w, r)
-		default:
-			http.NotFound(w, r)
-		}
-	})
+}
+
+// DatabaseServiceQueryServerStream is the server stream for the DatabaseService's Query RPC.
+type DatabaseServiceQueryServerStream struct {
+	stream connect.ServerStream
+}
+
+// Receive returns the next request message from the client.
+func (s DatabaseServiceQueryServerStream) Receive() (*v1.QueryRequest, error) {
+	var req v1.QueryRequest
+	if err := s.stream.Receive(&req); err != nil {
+		return nil, err
+	}
+	return &req, nil
+}
+
+// SendHeaders flushes the response headers without a message. The first Send does this implicitly.
+func (s DatabaseServiceQueryServerStream) SendHeaders() error {
+	return s.stream.SendHeaders()
+}
+
+// Send sends a response message to the client.
+func (s DatabaseServiceQueryServerStream) Send(res *v1.QueryResponse) error {
+	return s.stream.Send(res)
+}
+
+// DatabaseServiceDownloadServerStream is the server stream for the DatabaseService's Download RPC.
+type DatabaseServiceDownloadServerStream struct {
+	stream connect.ServerStream
+}
+
+// SendHeaders flushes the response headers without a message. The first Send does this implicitly.
+func (s DatabaseServiceDownloadServerStream) SendHeaders() error {
+	return s.stream.SendHeaders()
+}
+
+// Send sends a response message to the client.
+func (s DatabaseServiceDownloadServerStream) Send(res *v1.DownloadResponse) error {
+	return s.stream.Send(res)
+}
+
+// DatabaseServiceLatestSnapshotServerStream is the server stream for the DatabaseService's
+// LatestSnapshot RPC.
+type DatabaseServiceLatestSnapshotServerStream struct {
+	stream connect.ServerStream
+}
+
+// SendHeaders flushes the response headers without a message. The first Send does this implicitly.
+func (s DatabaseServiceLatestSnapshotServerStream) SendHeaders() error {
+	return s.stream.SendHeaders()
+}
+
+// Send sends a response message to the client.
+func (s DatabaseServiceLatestSnapshotServerStream) Send(res *v1.LatestSnapshotResponse) error {
+	return s.stream.Send(res)
+}
+
+// DatabaseServiceChangeSetServerStream is the server stream for the DatabaseService's ChangeSet
+// RPC.
+type DatabaseServiceChangeSetServerStream struct {
+	stream connect.ServerStream
+}
+
+// Receive returns the next request message from the client.
+func (s DatabaseServiceChangeSetServerStream) Receive() (*v1.ChangeSetRequest, error) {
+	var req v1.ChangeSetRequest
+	if err := s.stream.Receive(&req); err != nil {
+		return nil, err
+	}
+	return &req, nil
+}
+
+// SendHeaders flushes the response headers without a message. The first Send does this implicitly.
+func (s DatabaseServiceChangeSetServerStream) SendHeaders() error {
+	return s.stream.SendHeaders()
+}
+
+// Send sends a response message to the client.
+func (s DatabaseServiceChangeSetServerStream) Send(res *v1.ChangeSetResponse) error {
+	return s.stream.Send(res)
 }
 
 // UnimplementedDatabaseServiceHandler returns CodeUnimplemented from all methods.
 type UnimplementedDatabaseServiceHandler struct{}
 
-func (UnimplementedDatabaseServiceHandler) Query(context.Context, *connect.BidiStream[v1.QueryRequest, v1.QueryResponse]) error {
-	return connect.NewError(connect.CodeUnimplemented, errors.New("sql.v1.DatabaseService.Query is not implemented"))
+func (UnimplementedDatabaseServiceHandler) Query(context.Context, DatabaseServiceQueryServerStream) error {
+	return connect.NewError(connect.CodeUnimplemented, "sql.v1.DatabaseService.Query is not implemented")
 }
 
-func (UnimplementedDatabaseServiceHandler) DataSourceNames(context.Context, *connect.Request[v1.DataSourceNamesRequest]) (*connect.Response[v1.DataSourceNamesResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("sql.v1.DatabaseService.DataSourceNames is not implemented"))
+func (UnimplementedDatabaseServiceHandler) DataSourceNames(context.Context, *v1.DataSourceNamesRequest) (*v1.DataSourceNamesResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "sql.v1.DatabaseService.DataSourceNames is not implemented")
 }
 
-func (UnimplementedDatabaseServiceHandler) Download(context.Context, *connect.Request[v1.DownloadRequest], *connect.ServerStream[v1.DownloadResponse]) error {
-	return connect.NewError(connect.CodeUnimplemented, errors.New("sql.v1.DatabaseService.Download is not implemented"))
+func (UnimplementedDatabaseServiceHandler) Download(context.Context, *v1.DownloadRequest, DatabaseServiceDownloadServerStream) error {
+	return connect.NewError(connect.CodeUnimplemented, "sql.v1.DatabaseService.Download is not implemented")
 }
 
-func (UnimplementedDatabaseServiceHandler) LatestSnapshot(context.Context, *connect.Request[v1.LatestSnapshotRequest], *connect.ServerStream[v1.LatestSnapshotResponse]) error {
-	return connect.NewError(connect.CodeUnimplemented, errors.New("sql.v1.DatabaseService.LatestSnapshot is not implemented"))
+func (UnimplementedDatabaseServiceHandler) LatestSnapshot(context.Context, *v1.LatestSnapshotRequest, DatabaseServiceLatestSnapshotServerStream) error {
+	return connect.NewError(connect.CodeUnimplemented, "sql.v1.DatabaseService.LatestSnapshot is not implemented")
 }
 
-func (UnimplementedDatabaseServiceHandler) ReplicationIDs(context.Context, *connect.Request[v1.ReplicationIDsRequest]) (*connect.Response[v1.ReplicationIDsResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("sql.v1.DatabaseService.ReplicationIDs is not implemented"))
+func (UnimplementedDatabaseServiceHandler) ReplicationIDs(context.Context, *v1.ReplicationIDsRequest) (*v1.ReplicationIDsResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "sql.v1.DatabaseService.ReplicationIDs is not implemented")
 }
 
-func (UnimplementedDatabaseServiceHandler) ChangeSet(context.Context, *connect.BidiStream[v1.ChangeSetRequest, v1.ChangeSetResponse]) error {
-	return connect.NewError(connect.CodeUnimplemented, errors.New("sql.v1.DatabaseService.ChangeSet is not implemented"))
+func (UnimplementedDatabaseServiceHandler) ChangeSet(context.Context, DatabaseServiceChangeSetServerStream) error {
+	return connect.NewError(connect.CodeUnimplemented, "sql.v1.DatabaseService.ChangeSet is not implemented")
+}
+
+type databaseServiceClient struct {
+	client *connect.Client
+}
+
+func (c *databaseServiceClient) Query(ctx context.Context) (DatabaseServiceQueryClientStream, error) {
+	stream, err := c.client.CallClientStream(ctx, databaseServiceQuerySpec())
+	if err != nil {
+		return DatabaseServiceQueryClientStream{}, err
+	}
+	return DatabaseServiceQueryClientStream{stream: stream}, nil
+}
+
+func (c *databaseServiceClient) DataSourceNames(ctx context.Context, req *v1.DataSourceNamesRequest) (*v1.DataSourceNamesResponse, error) {
+	var res v1.DataSourceNamesResponse
+	if err := c.client.CallUnary(ctx, databaseServiceDataSourceNamesSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *databaseServiceClient) Download(ctx context.Context, req *v1.DownloadRequest) (DatabaseServiceDownloadClientStream, error) {
+	stream, err := c.client.CallServerStream(ctx, databaseServiceDownloadSpec(), req)
+	if err != nil {
+		return DatabaseServiceDownloadClientStream{}, err
+	}
+	return DatabaseServiceDownloadClientStream{stream: stream}, nil
+}
+
+func (c *databaseServiceClient) LatestSnapshot(ctx context.Context, req *v1.LatestSnapshotRequest) (DatabaseServiceLatestSnapshotClientStream, error) {
+	stream, err := c.client.CallServerStream(ctx, databaseServiceLatestSnapshotSpec(), req)
+	if err != nil {
+		return DatabaseServiceLatestSnapshotClientStream{}, err
+	}
+	return DatabaseServiceLatestSnapshotClientStream{stream: stream}, nil
+}
+
+func (c *databaseServiceClient) ReplicationIDs(ctx context.Context, req *v1.ReplicationIDsRequest) (*v1.ReplicationIDsResponse, error) {
+	var res v1.ReplicationIDsResponse
+	if err := c.client.CallUnary(ctx, databaseServiceReplicationIDsSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *databaseServiceClient) ChangeSet(ctx context.Context) (DatabaseServiceChangeSetClientStream, error) {
+	stream, err := c.client.CallClientStream(ctx, databaseServiceChangeSetSpec())
+	if err != nil {
+		return DatabaseServiceChangeSetClientStream{}, err
+	}
+	return DatabaseServiceChangeSetClientStream{stream: stream}, nil
+}
+
+type databaseServiceHandler struct{ svc DatabaseServiceHandler }
+
+func (h databaseServiceHandler) query(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	return h.svc.Query(ctx, DatabaseServiceQueryServerStream{stream: stream})
+}
+
+func (h databaseServiceHandler) dataSourceNames(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.DataSourceNamesRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.DataSourceNames(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h databaseServiceHandler) download(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.DownloadRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	return h.svc.Download(ctx, &req, DatabaseServiceDownloadServerStream{stream: stream})
+}
+
+func (h databaseServiceHandler) latestSnapshot(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.LatestSnapshotRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	return h.svc.LatestSnapshot(ctx, &req, DatabaseServiceLatestSnapshotServerStream{stream: stream})
+}
+
+func (h databaseServiceHandler) replicationIDs(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ReplicationIDsRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ReplicationIDs(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h databaseServiceHandler) changeSet(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	return h.svc.ChangeSet(ctx, DatabaseServiceChangeSetServerStream{stream: stream})
 }

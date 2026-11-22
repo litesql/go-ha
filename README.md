@@ -222,6 +222,7 @@ go-ha provides several driver implementations:
 | rowIdentify            | Row identification strategy: `pk`, `rowid`, or `full`.                      | pk              |
 | snapshotInterval       | Interval between database snapshots.                                        | 1m              |
 | streamMaxAge           | Maximum age of messages in replication stream.                              |                 |
+| metadataRetention      | Retention duration for internal metadata compaction (`ha_lww_versions` and `COMMITTED` `ha_2pc_transactions`). | `streamMaxAge` |
 | 2pcPeers      | Comma-separated list of peer addresses participating in distributed two-phase commit coordination. | |
 | 2pcTimeout    | Timeout for distributed two-phase commit coordination. | 60s |
 

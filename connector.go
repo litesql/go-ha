@@ -15,12 +15,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"connectrpc.com/connect"
+	"connectrpc.com/connect/v2"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"go.opentelemetry.io/otel/attribute"
@@ -33,15 +34,18 @@ import (
 
 type Connector struct {
 	mu                      *sync.Mutex
+	stateMu                 sync.RWMutex
 	driver                  driver.Driver
 	connHooksProvider       ConnHooksProvider
 	backupFn                BackupFn
 	dsn                     string
+	connectorKey            string
 	name                    string
 	extensions              []string
 	embeddedNatsConfig      *EmbeddedNatsConfig
 	replicas                int
 	streamMaxAge            time.Duration
+	metadataRetention       time.Duration
 	replicationURL          string
 	natsOptions             []nats.Option
 	replicationStream       string
@@ -57,6 +61,7 @@ type Connector struct {
 	clusterSize             int
 	waitFor                 chan struct{}
 	natsConn                *nats.Conn
+	ownsNatsConn            bool
 	replicationSubject      string
 	started                 atomic.Bool
 	otelEnabled             bool
@@ -73,6 +78,7 @@ type Connector struct {
 
 	leaderElectionLocalTarget string
 	leaderProvider            LeaderProvider
+	leaderCancel              context.CancelFunc
 
 	db          *sql.DB
 	queryRouter *regexp.Regexp
@@ -85,21 +91,35 @@ type Connector struct {
 	proxiedDB               *sql.DB
 	proxiedPositionProvider ProxiedPositionProvider
 
-	closers []io.Closer
+	obsMu          sync.Mutex
+	obsLagCache    map[string]uint64
+	obsLagCachedAt time.Time
+	obsLagErr      string
+
+	closeCh   chan struct{}
+	closeOnce sync.Once
+	closers   []io.Closer
 }
 
 func NewConnector(dsn string, drv driver.Driver, connHooksFactory ConnHooksFactory, backupFn BackupFn, options ...Option) (*Connector, error) {
-	if c, ok := LookupConnector(dsn); ok {
-		return c, nil
-	}
+	connKey := normalizeConnectorKey(dsn)
 
 	muConnectors.Lock()
+	if existing, ok := connectors[connKey]; ok {
+		muConnectors.Unlock()
+		return existing, nil
+	}
+	if existing, ok := connectors[dsn]; ok {
+		muConnectors.Unlock()
+		return existing, nil
+	}
 	defer muConnectors.Unlock()
 
 	c := Connector{
 		mu:                &sync.Mutex{},
 		clusterSize:       1,
 		dsn:               dsn,
+		connectorKey:      connKey,
 		driver:            drv,
 		backupFn:          backupFn,
 		rowIdentify:       PK,
@@ -109,6 +129,7 @@ func NewConnector(dsn string, drv driver.Driver, connHooksFactory ConnHooksFacto
 		replicas:          1,
 		leaderProvider:    &StaticLeader{},
 		autoStart:         true,
+		closeCh:           make(chan struct{}),
 		natsOptions: []nats.Option{
 			nats.DisconnectErrHandler(func(nc *nats.Conn, err error) {
 				if err != nil {
@@ -126,17 +147,25 @@ func NewConnector(dsn string, drv driver.Driver, connHooksFactory ConnHooksFacto
 			nats.MaxReconnects(-1),
 		},
 	}
+	var cleanupOnFail []func()
 	connectorCreated := false
 	defer func() {
 		if !connectorCreated {
 			if err := c.telemetry.close(); err != nil {
 				slog.Error("failed to unregister OpenTelemetry metrics", "error", err)
 			}
+			for i := len(cleanupOnFail) - 1; i >= 0; i-- {
+				cleanupOnFail[i]()
+			}
+			for i := len(c.closers) - 1; i >= 0; i-- {
+				_ = c.closers[i].Close()
+			}
 		}
 	}()
 	for _, opt := range options {
 		opt(&c)
 	}
+	c.applyEffectiveMetadataRetention()
 	if c.name == "" {
 		hostname, err := os.Hostname()
 		if err != nil {
@@ -165,6 +194,22 @@ func NewConnector(dsn string, drv driver.Driver, connHooksFactory ConnHooksFacto
 			natsClientServers[c.embeddedNatsConfig] = ncs
 			natsConn = ncs.client
 		}
+		cleanupOnFail = append(cleanupOnFail, func() {
+			if cur, exists := natsClientServers[c.embeddedNatsConfig]; exists {
+				cur.count--
+				natsClientServers[c.embeddedNatsConfig] = cur
+				if cur.count <= 0 {
+					if !cur.client.IsClosed() {
+						cur.client.Close()
+					}
+					delete(natsClientServers, c.embeddedNatsConfig)
+					if cur.server.Running() {
+						go cur.server.Shutdown()
+						cur.server.WaitForShutdown()
+					}
+				}
+			}
+		})
 	}
 
 	if c.replicationURL != "" {
@@ -172,6 +217,10 @@ func NewConnector(dsn string, drv driver.Driver, connHooksFactory ConnHooksFacto
 		if err != nil {
 			return nil, fmt.Errorf("failed to connect to NATS server at %q: %w", c.replicationURL, err)
 		}
+		c.ownsNatsConn = true
+		cleanupOnFail = append(cleanupOnFail, func() {
+			natsConn.Close()
+		})
 	}
 
 	if c.replicationID == "" {
@@ -191,13 +240,20 @@ func NewConnector(dsn string, drv driver.Driver, connHooksFactory ConnHooksFacto
 		if natsConn == nil {
 			return nil, fmt.Errorf("no NATS connection available to start leader election")
 		}
-		leaderProvider, err := StartLeaderElection(context.Background(),
+		leaderCtx, leaderCancel := context.WithCancel(context.Background())
+		c.leaderCancel = leaderCancel
+		cleanupOnFail = append(cleanupOnFail, leaderCancel)
+		leaderProvider, err := StartLeaderElection(leaderCtx,
 			c.leaderElectionLocalTarget, natsConn, subject, c.clusterSize, c.replicas, filepath.Join(os.TempDir(), fmt.Sprintf("ha-election-%s.log", c.name)))
 		if err != nil {
 			return nil, fmt.Errorf("failed to start leader election: %w", err)
 		}
 		c.leaderProvider = leaderProvider
 	}
+
+	// Initialize connection hooks provider before constructing subscribers so
+	// both DBSubscriber and NATSSubscriber receive a non-nil ConnProvider.
+	c.connHooksProvider = connHooksFactory()
 
 	if natsConn != nil && c.publisher == nil {
 		streamConfig := jetstream.StreamConfig{
@@ -213,6 +269,9 @@ func NewConnector(dsn string, drv driver.Driver, connHooksFactory ConnHooksFacto
 		if err != nil {
 			return nil, fmt.Errorf("failed to start NATS publisher: %w", err)
 		}
+	}
+	if pubCloser, ok := c.publisher.(io.Closer); ok {
+		c.closers = append(c.closers, pubCloser)
 	}
 
 	var (
@@ -236,10 +295,9 @@ func NewConnector(dsn string, drv driver.Driver, connHooksFactory ConnHooksFacto
 		if err != nil {
 			return nil, fmt.Errorf("failed to start DB subscriber: %w", err)
 		}
+		localDBPub.sharedSub = localDBSub
 		c.subscriber = localDBSub
 	}
-
-	c.connHooksProvider = connHooksFactory()
 
 	if localDBPub != nil && localDBSub != nil {
 		tempDB := sql.OpenDB(&c)
@@ -273,7 +331,7 @@ func NewConnector(dsn string, drv driver.Driver, connHooksFactory ConnHooksFacto
 	if natsConn != nil {
 		if c.subscriber == nil {
 			durable := normalizeNatsIdentifier(fmt.Sprintf("%s_%s", c.replicationID, c.name))
-			c.subscriber, err = NewNATSSubscriber(NATSSubscriberConfig{
+			natsSub, err := NewNATSSubscriber(NATSSubscriberConfig{
 				Node:         c.name,
 				Durable:      durable,
 				NatsConn:     natsConn,
@@ -287,22 +345,24 @@ func NewConnector(dsn string, drv driver.Driver, connHooksFactory ConnHooksFacto
 			if err != nil {
 				return nil, fmt.Errorf("failed to create NATS subscriber: %w", err)
 			}
+			c.subscriber = natsSub
+			c.closers = append(c.closers, natsSub)
 		}
 		if c.snapshotter == nil {
-			c.snapshotter, err = NewNATSSnapshotter(context.Background(), natsConn, c.replicas, c.replicationStream, c.db, backupFn, c.snapshotInterval, c.subscriber, c.replicationID)
+			natsSnap, err := NewNATSSnapshotter(context.Background(), natsConn, c.replicas, c.replicationStream, c.db, backupFn, c.snapshotInterval, c.subscriber, c.replicationID)
 			if err != nil {
 				return nil, fmt.Errorf("failed to create NATS snapshotter: %w", err)
 			}
+			c.snapshotter = natsSnap
+			c.closers = append(c.closers, natsSnap)
 		}
 	}
 	if c.publisher == nil {
 		c.publisher = NewNoopPublisher()
-	} else {
-		if c.asyncPublisher {
-			asyncPublisher := NewOutboxPublisher(c.publisher, subject)
-			c.publisher = asyncPublisher
-			c.closers = append(c.closers, asyncPublisher)
-		}
+	} else if c.asyncPublisher {
+		asyncPublisher := NewOutboxPublisher(c.publisher, subject)
+		c.publisher = asyncPublisher
+		c.closers = append(c.closers, asyncPublisher)
 	}
 	if c.subscriber == nil {
 		c.subscriber = NewNoopSubscriber()
@@ -329,16 +389,15 @@ func NewConnector(dsn string, drv driver.Driver, connHooksFactory ConnHooksFacto
 			if err != nil {
 				return nil, fmt.Errorf("failed to start gRPC server: %w", err)
 			}
-			opts := make([]connect.HandlerOption, 0)
+			var interceptors []connect.ServerInterceptor
 			if c.grpcToken == "" {
 				slog.Warn("no gRPC token configured, the gRPC server will be unauthenticated. Do not use this configuration in production environments!")
 			} else {
 				authInterceptor := haconnect.NewAuthInterceptor(c.grpcToken)
-				opts = append(opts, connect.WithInterceptors(authInterceptor))
+				interceptors = append(interceptors, authInterceptor)
 			}
-			path, handler := ConnectHandler(opts...)
 			mux := http.NewServeMux()
-			mux.Handle(path, handler)
+			MountConnect(mux, interceptors)
 			p := new(http.Protocols)
 			p.SetHTTP1(true)
 			p.SetUnencryptedHTTP2(true)
@@ -353,11 +412,23 @@ func NewConnector(dsn string, drv driver.Driver, connHooksFactory ConnHooksFacto
 				}
 			}()
 			grpcServers[c.grpcPort] = &haconnect.Server{
-				Server: &s,
+				Server:         &s,
+				ReferenceCount: 1,
 			}
 		} else {
 			grpcServers[c.grpcPort].ReferenceCount++
 		}
+		cleanupOnFail = append(cleanupOnFail, func() {
+			if srv, exists := grpcServers[c.grpcPort]; exists {
+				srv.ReferenceCount--
+				if srv.ReferenceCount <= 0 {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					_ = srv.Shutdown(ctx)
+					delete(grpcServers, c.grpcPort)
+				}
+			}
+		})
 	}
 
 	if c.autoStart {
@@ -372,6 +443,7 @@ func NewConnector(dsn string, drv driver.Driver, connHooksFactory ConnHooksFacto
 				return nil, fmt.Errorf("failed to start subscriber: %w", err)
 			}
 			c.started.Store(true)
+			c.startMetadataCompactor()
 			if c.snapshotter != nil {
 				if c.snapshotter.DB() == nil {
 					c.snapshotter.SetDB(c.db)
@@ -393,34 +465,60 @@ func NewConnector(dsn string, drv driver.Driver, connHooksFactory ConnHooksFacto
 				}
 			}
 			go func() {
-				<-c.waitFor
-				c.db = sql.OpenDB(&c)
-				c.closers = append(c.closers, c.db)
-				if c.subscriber.DB() == nil {
-					c.subscriber.SetDB(c.db)
+				select {
+				case <-c.waitFor:
+				case <-c.closeCh:
+					return
 				}
+				c.stateMu.Lock()
+				select {
+				case <-c.closeCh:
+					c.stateMu.Unlock()
+					return
+				default:
+				}
+				db := sql.OpenDB(&c)
+				c.db = db
+				c.closers = append(c.closers, db)
 				if delayedStartPub, ok := c.publisher.(*delayedStartPublisher); ok {
 					c.publisher = delayedStartPub.pub
+				}
+				pub := c.publisher
+				c.stateMu.Unlock()
+
+				if c.subscriber.DB() == nil {
+					c.subscriber.SetDB(db)
 				}
 				err := c.subscriber.Start()
 				if err != nil {
 					slog.Error("failed to start subscriber", "error", err)
 				} else {
 					c.started.Store(true)
+					c.startMetadataCompactor()
 				}
 				if c.snapshotter != nil {
 					if c.snapshotter.DB() == nil {
-						c.snapshotter.SetDB(c.db)
+						c.snapshotter.SetDB(db)
 					}
 					c.snapshotter.Start()
 				}
-				if binder, ok := c.publisher.(interface{ BindLocalDB(*sql.DB) error }); ok {
+				if binder, ok := pub.(interface{ BindLocalDB(*sql.DB) error }); ok {
 					localDB := sql.OpenDB(&noHooksConnector{driver: c.driver, dsn: c.dsn})
 					if err := binder.BindLocalDB(localDB); err != nil {
 						localDB.Close()
-						panic(fmt.Errorf("bind two-phase commit local database: %w", err))
+						slog.Error("bind two-phase commit local database failed", "error", err)
+						return
 					}
-					c.closers = append(c.closers, localDB)
+					c.stateMu.Lock()
+					select {
+					case <-c.closeCh:
+						c.stateMu.Unlock()
+						_ = localDB.Close()
+						return
+					default:
+						c.closers = append(c.closers, localDB)
+					}
+					c.stateMu.Unlock()
 				}
 			}()
 		}
@@ -443,42 +541,59 @@ func NewConnector(dsn string, drv driver.Driver, connHooksFactory ConnHooksFacto
 
 	slog.Debug("go-ha connector created", "dsn", dsn, "replication_id", c.replicationID, "node_name", c.name, "pub", fmt.Sprintf("%T", c.publisher), "sub", fmt.Sprintf("%T", c.subscriber), "snapshotter", fmt.Sprintf("%T", c.snapshotter), "proxiedDB", c.proxiedDB != nil, "telemetry", c.otelEnabled)
 
-	connectors[dsn] = &c
+	connectors[connKey] = &c
 	connectorCreated = true
 	return &c, nil
 }
 
 func (c *Connector) SetProxiedDB(db *sql.DB) {
+	c.stateMu.Lock()
 	c.proxiedDB = db
+	c.stateMu.Unlock()
 }
 
 func (c *Connector) ProxiedDB() *sql.DB {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
 	return c.proxiedDB
 }
 
 func (c *Connector) SetProxiedPositionProvider(provider ProxiedPositionProvider) {
+	c.stateMu.Lock()
 	c.proxiedPositionProvider = provider
+	c.stateMu.Unlock()
 }
 
 func (c *Connector) ProxiedPositionProvider() ProxiedPositionProvider {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
 	return c.proxiedPositionProvider
 }
 
 func (c *Connector) Start(db *sql.DB) error {
-	c.db = db
+	c.stateMu.Lock()
+	if db != nil {
+		c.db = db
+	}
 	if c.autoStart {
+		c.stateMu.Unlock()
 		return nil
 	}
 	if delayedStartPub, ok := c.publisher.(*delayedStartPublisher); ok {
 		c.publisher = delayedStartPub.pub
 	}
-	if binder, ok := c.publisher.(interface{ BindLocalDB(*sql.DB) error }); ok {
+	pub := c.publisher
+	c.stateMu.Unlock()
+
+	if binder, ok := pub.(interface{ BindLocalDB(*sql.DB) error }); ok {
 		localDB := sql.OpenDB(&noHooksConnector{driver: c.driver, dsn: c.dsn})
 		if err := binder.BindLocalDB(localDB); err != nil {
 			localDB.Close()
 			return fmt.Errorf("bind two-phase commit local database: %w", err)
 		}
+		c.stateMu.Lock()
 		c.closers = append(c.closers, localDB)
+		c.stateMu.Unlock()
 	}
 	if db != nil {
 		c.subscriber.SetDB(db)
@@ -488,6 +603,7 @@ func (c *Connector) Start(db *sql.DB) error {
 		return err
 	}
 	c.started.Store(true)
+	c.startMetadataCompactor()
 
 	if c.snapshotter != nil {
 		if db != nil {
@@ -502,7 +618,7 @@ func (c *Connector) Backup(ctx context.Context, writer io.Writer) error {
 	if c.backupFn == nil {
 		return fmt.Errorf("backup function not configured")
 	}
-	return c.backupFn(ctx, c.db, writer)
+	return c.backupFn(ctx, c.DB(), writer)
 }
 
 func (c *Connector) NodeName() string {
@@ -534,6 +650,8 @@ func (c *Connector) QueryRouter() *regexp.Regexp {
 }
 
 func (c *Connector) Publisher() Publisher {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
 	return c.publisher
 }
 
@@ -550,6 +668,8 @@ func (c *Connector) Snapshotter() DBSnapshotter {
 }
 
 func (c *Connector) DB() *sql.DB {
+	c.stateMu.RLock()
+	defer c.stateMu.RUnlock()
 	return c.db
 }
 
@@ -592,10 +712,11 @@ func (c *Connector) LatestSnapshot(ctx context.Context) (uint64, io.ReadCloser, 
 }
 
 func (c *Connector) PubSeq() uint64 {
-	if c.publisher == nil {
+	pub := c.Publisher()
+	if pub == nil {
 		return 0
 	}
-	return c.publisher.Sequence()
+	return pub.Sequence()
 }
 
 func (c *Connector) LatestSeq() uint64 {
@@ -607,14 +728,15 @@ func (c *Connector) LatestSeq() uint64 {
 
 func (c *Connector) ContiguousSeq() uint64 {
 	latest := c.LatestSeq()
-	if c.publisher == nil {
+	pub := c.Publisher()
+	if pub == nil {
 		return latest
 	}
 	var start, end uint64
-	if rp, ok := c.publisher.(interface{ SequenceRange() (uint64, uint64) }); ok {
+	if rp, ok := pub.(interface{ SequenceRange() (uint64, uint64) }); ok {
 		start, end = rp.SequenceRange()
 	} else {
-		end = c.publisher.Sequence()
+		end = pub.Sequence()
 		start = end
 	}
 	if end > latest && start <= latest+1 {
@@ -643,48 +765,170 @@ func (c *Connector) UndoByTime(ctx context.Context, duration time.Duration, filt
 	return c.subscriber.UndoByTime(ctx, duration, filterType, filterEntities)
 }
 
+func (c *Connector) effectiveMetadataRetention() time.Duration {
+	if c.metadataRetention > 0 {
+		return c.metadataRetention
+	}
+	if c.streamMaxAge > 0 {
+		return c.streamMaxAge
+	}
+	return 0
+}
+
+func applyLWWRetentionRecursive(interceptor ChangeSetInterceptor, ttl time.Duration) {
+	if interceptor == nil || ttl <= 0 {
+		return
+	}
+	switch v := interceptor.(type) {
+	case *LastWriterWinsInterceptor:
+		if v.retentionTTL <= 0 {
+			v.retentionTTL = ttl
+		}
+	case *CompositeInterceptor:
+		for _, sub := range v.interceptors {
+			applyLWWRetentionRecursive(sub, ttl)
+		}
+	}
+}
+
+func collectLWWInterceptors(interceptor ChangeSetInterceptor, out *[]*LastWriterWinsInterceptor) {
+	switch v := interceptor.(type) {
+	case *LastWriterWinsInterceptor:
+		*out = append(*out, v)
+	case *CompositeInterceptor:
+		for _, sub := range v.interceptors {
+			collectLWWInterceptors(sub, out)
+		}
+	}
+}
+
+func (c *Connector) applyEffectiveMetadataRetention() {
+	if ttl := c.effectiveMetadataRetention(); ttl > 0 {
+		applyLWWRetentionRecursive(c.interceptor, ttl)
+	}
+}
+
+// PruneMetadata compacts internal HA metadata tables (LWW version/tombstone records
+// and COMMITTED two-phase commit transaction records) older than olderThan.
+func (c *Connector) PruneMetadata(ctx context.Context, olderThan time.Duration) error {
+	if olderThan <= 0 {
+		return nil
+	}
+	db := c.DB()
+	if db == nil {
+		return nil
+	}
+	cutoff := time.Now().Add(-olderThan)
+	localCtx := ContextLocalDB(ctx, true)
+
+	var errs error
+	var lwwList []*LastWriterWinsInterceptor
+	collectLWWInterceptors(c.interceptor, &lwwList)
+	for _, lww := range lwwList {
+		if _, err := lww.PruneBefore(localCtx, db, cutoff); err != nil {
+			errs = errors.Join(errs, err)
+		}
+	}
+	if _, err := haconnect.PruneTwoPhaseTransactions(localCtx, db, cutoff); err != nil {
+		errs = errors.Join(errs, err)
+	}
+	return errs
+}
+
+func (c *Connector) startMetadataCompactor() {
+	ttl := c.effectiveMetadataRetention()
+	if ttl <= 0 {
+		return
+	}
+	interval := ttl / 2
+	if interval < 10*time.Second {
+		interval = 10 * time.Second
+	}
+	if interval > 10*time.Minute {
+		interval = 10 * time.Minute
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-c.closeCh:
+				return
+			case <-ticker.C:
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				if err := c.PruneMetadata(ctx, ttl); err != nil {
+					slog.Debug("metadata compaction encountered an error", "error", err)
+				}
+				cancel()
+			}
+		}
+	}()
+}
+
 func (c *Connector) Close() {
-	if err := c.telemetry.close(); err != nil {
-		slog.Error("failed to unregister OpenTelemetry metrics", "error", err)
-	}
-	for _, closer := range c.closers {
-		closer.Close()
-	}
+	c.closeOnce.Do(func() {
+		if c.closeCh != nil {
+			close(c.closeCh)
+		}
+		if c.leaderCancel != nil {
+			c.leaderCancel()
+		}
+		if err := c.telemetry.close(); err != nil {
+			slog.Error("failed to unregister OpenTelemetry metrics", "error", err)
+		}
 
-	muConnectors.Lock()
-	defer muConnectors.Unlock()
+		c.stateMu.Lock()
+		closers := slices.Clone(c.closers)
+		c.closers = nil
+		c.stateMu.Unlock()
 
-	delete(connectors, c.dsn)
+		// Close in reverse initialization order so subscribers/snapshotters/outbox stop before DB closes.
+		for i := len(closers) - 1; i >= 0; i-- {
+			_ = closers[i].Close()
+		}
 
-	if c.embeddedNatsConfig != nil {
-		ncs, ok := natsClientServers[c.embeddedNatsConfig]
-		if ok {
-			ncs.count--
-			natsClientServers[c.embeddedNatsConfig] = ncs
-			if ncs.count <= 0 {
-				if !ncs.client.IsClosed() {
-					ncs.client.Close()
-				}
-				delete(natsClientServers, c.embeddedNatsConfig)
-				if ncs.server.Running() {
-					go ncs.server.Shutdown()
-					ncs.server.WaitForShutdown()
+		if c.ownsNatsConn && c.natsConn != nil && !c.natsConn.IsClosed() {
+			c.natsConn.Close()
+		}
+
+		muConnectors.Lock()
+		defer muConnectors.Unlock()
+
+		delete(connectors, c.dsn)
+		if c.connectorKey != "" {
+			delete(connectors, c.connectorKey)
+		}
+
+		if c.embeddedNatsConfig != nil {
+			ncs, ok := natsClientServers[c.embeddedNatsConfig]
+			if ok {
+				ncs.count--
+				natsClientServers[c.embeddedNatsConfig] = ncs
+				if ncs.count <= 0 {
+					if !ncs.client.IsClosed() {
+						ncs.client.Close()
+					}
+					delete(natsClientServers, c.embeddedNatsConfig)
+					if ncs.server.Running() {
+						go ncs.server.Shutdown()
+						ncs.server.WaitForShutdown()
+					}
 				}
 			}
 		}
-	}
 
-	if c.grpcPort > 0 {
-		if server, ok := grpcServers[c.grpcPort]; ok {
-			server.ReferenceCount--
-			if server.ReferenceCount <= 0 {
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				server.Shutdown(ctx)
-				delete(grpcServers, c.grpcPort)
+		if c.grpcPort > 0 {
+			if server, ok := grpcServers[c.grpcPort]; ok {
+				server.ReferenceCount--
+				if server.ReferenceCount <= 0 {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					_ = server.Shutdown(ctx)
+					delete(grpcServers, c.grpcPort)
+				}
 			}
 		}
-	}
+	})
 }
 
 func (c *Connector) Driver() driver.Driver {

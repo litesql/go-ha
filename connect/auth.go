@@ -6,58 +6,58 @@ import (
 	"errors"
 	"strings"
 
-	"connectrpc.com/connect"
+	"connectrpc.com/connect/v2"
 )
 
 const tokenHeader = "authorization"
 
 var errInvalidToken = errors.New("invalid authorization token")
 
-type authInterceptor struct {
-	token string
-}
-
-func NewAuthInterceptor(token string) *authInterceptor {
-	return &authInterceptor{
-		token: token,
-	}
-}
-
-func (i *authInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
-	return func(
-		ctx context.Context,
-		req connect.AnyRequest,
-	) (connect.AnyResponse, error) {
-		if req.Spec().IsClient {
-			req.Header().Set(tokenHeader, "Bearer "+i.token)
-		} else if !equalTokens(strings.TrimPrefix(req.Header().Get(tokenHeader), "Bearer "), i.token) {
-			return nil, connect.NewError(connect.CodeUnauthenticated, errInvalidToken)
+// NewAuthInterceptor returns a server-side Connect v2 interceptor that validates
+// the Authorization token on incoming unary and streaming RPCs.
+func NewAuthInterceptor(token string) connect.ServerInterceptor {
+	return func(next connect.ServerFunc) connect.ServerFunc {
+		return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
+			callInfo, ok := connect.CallInfoForServerContext(ctx)
+			if !ok || !validAuthHeader(callInfo.RequestHeader().Get(tokenHeader), token) {
+				return connect.NewError(connect.CodeUnauthenticated, errInvalidToken.Error()).WithCause(errInvalidToken)
+			}
+			return next(ctx, spec, stream)
 		}
-		return next(ctx, req)
 	}
 }
 
-func (i *authInterceptor) WrapStreamingClient(next connect.StreamingClientFunc) connect.StreamingClientFunc {
-	return func(
-		ctx context.Context,
-		spec connect.Spec,
-	) connect.StreamingClientConn {
-		conn := next(ctx, spec)
-		conn.RequestHeader().Set(tokenHeader, i.token)
-		return conn
-	}
-}
-
-func (i *authInterceptor) WrapStreamingHandler(next connect.StreamingHandlerFunc) connect.StreamingHandlerFunc {
-	return func(
-		ctx context.Context,
-		conn connect.StreamingHandlerConn,
-	) error {
-		if !equalTokens(strings.TrimPrefix(conn.RequestHeader().Get(tokenHeader), "Bearer "), i.token) {
-			return connect.NewError(connect.CodeUnauthenticated, errInvalidToken)
+// NewClientAuthInterceptor returns a client-side Connect v2 interceptor that attaches
+// the Authorization Bearer token to outgoing unary and streaming RPCs.
+func NewClientAuthInterceptor(token string) connect.ClientInterceptor {
+	formatted := formatBearerToken(token)
+	return func(next connect.ClientFunc) connect.ClientFunc {
+		return func(ctx context.Context, spec connect.Spec) (connect.ClientStream, error) {
+			callInfo, ok := connect.CallInfoForClientContext(ctx)
+			if !ok {
+				ctx, callInfo = connect.NewClientContext(ctx)
+			}
+			callInfo.RequestHeader().Set(tokenHeader, formatted)
+			return next(ctx, spec)
 		}
-		return next(ctx, conn)
 	}
+}
+
+func formatBearerToken(token string) string {
+	if len(token) >= 7 && strings.EqualFold(token[:7], "Bearer ") {
+		return token
+	}
+	return "Bearer " + token
+}
+
+func validAuthHeader(headerVal, expectedToken string) bool {
+	if equalTokens(headerVal, expectedToken) {
+		return true
+	}
+	if len(headerVal) >= 7 && strings.EqualFold(headerVal[:7], "Bearer ") {
+		return equalTokens(headerVal[7:], expectedToken)
+	}
+	return false
 }
 
 func equalTokens(a, b string) bool {

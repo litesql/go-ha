@@ -15,7 +15,7 @@ import (
 
 var (
 	ErrInvalidSQL           = fmt.Errorf("invalid SQL")
-	cache, _                = lru.New[string, []*Statement](256)
+	cache, _                = lru.New[string, []*Statement](4096)
 	supportedAggregateFuncs = []string{"COUNT", "SUM", "TOTAL", "MAX", "MIN", "AVG", "STRING_AGG", "GROUP_CONCAT"}
 )
 
@@ -415,7 +415,7 @@ func (s *Statement) RewriteQueryToAggregate() (query string, aggregateFunctions 
 		if !ok {
 			continue
 		}
-		if call.Name.Name != "avg" {
+		if !strings.EqualFold(call.Name.Name, "avg") {
 			continue
 		}
 		count := call.Clone()

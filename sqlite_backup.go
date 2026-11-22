@@ -15,6 +15,17 @@ func BackupWithAdapter[T any](
 	w io.Writer,
 	serialize func(rawConn T) ([]byte, error),
 	backupToFile func(ctx context.Context, rawConn T, destName string) error,
+) error {
+	return BackupWithAdapterCopy(ctx, db, w, serialize, backupToFile, nil)
+}
+
+func BackupWithAdapterCopy[T any](
+	ctx context.Context,
+	db *sql.DB,
+	w io.Writer,
+	serialize func(rawConn T) ([]byte, error),
+	backupToFile func(ctx context.Context, rawConn T, destName string) error,
+	copyOut func(dst io.Writer, src io.Reader) (int64, error),
 ) (retErr error) {
 	telemetry, err := defaultSQLiteTelemetry()
 	if err != nil {
@@ -78,6 +89,10 @@ func BackupWithAdapter[T any](
 	}
 	defer final.Close()
 
+	if copyOut != nil {
+		written, err = copyOut(w, final)
+		return err
+	}
 	written, err = io.Copy(w, final)
 	return err
 }

@@ -187,18 +187,12 @@ func ConnectHandler(interceptors ...connect.ServerInterceptor) (path string, han
 	return "/" + sqlv1connect.DatabaseServiceName + "/", mux
 }
 
-type ctxKey int
-
-const localDBKey ctxKey = iota
-
 func ContextLocalDB(ctx context.Context, useLocalDB bool) context.Context {
-	return context.WithValue(ctx, localDBKey, useLocalDB)
+	return haconnect.ContextLocalDB(ctx, useLocalDB)
 }
 
 func LocalDB(ctx context.Context) bool {
-	v := ctx.Value(localDBKey)
-	localDB, ok := v.(bool)
-	return ok && localDB
+	return haconnect.LocalDB(ctx)
 }
 
 func LatestSnapshot(ctx context.Context, dsn string, options ...Option) (sequence uint64, reader io.ReadCloser, err error) {

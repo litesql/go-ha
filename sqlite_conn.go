@@ -317,7 +317,7 @@ func (c *Conn) ExecContext(ctx context.Context, query string, args []driver.Name
 		}
 
 		for _, stmt := range stmts {
-			if c.twoPhaseEnabled() && isTransactionControl(stmt) {
+			if !LocalDB(ctx) && c.twoPhaseEnabled() && isTransactionControl(stmt) {
 				return nil, errors.New("use database/sql transaction methods when two-phase commit is enabled")
 			}
 			if stmt.ModifiesDatabase() {
@@ -326,7 +326,7 @@ func (c *Conn) ExecContext(ctx context.Context, query string, args []driver.Name
 			}
 		}
 	}
-	if c.redirectToGrpc(modifies) {
+	if !LocalDB(ctx) && c.redirectToGrpc(modifies) {
 		return c.redirectExecToGrpc(ctx, query, args)
 	}
 
@@ -340,8 +340,10 @@ func (c *Conn) ExecContext(ctx context.Context, query string, args []driver.Name
 	}
 	if ddlCommands.Len() > 0 {
 		ClearTableSchemaCache(c.connector.ReplicationID())
-		if err := c.addSQLChange(ddlCommands.String(), nil); err != nil {
-			return nil, err
+		if !LocalDB(ctx) {
+			if err := c.addSQLChange(ddlCommands.String(), nil); err != nil {
+				return nil, err
+			}
 		}
 	}
 	var (
@@ -360,7 +362,7 @@ func (c *Conn) ExecContext(ctx context.Context, query string, args []driver.Name
 	} else {
 		res, err = c.baseExecContext(ctx, query, args)
 	}
-	if err != nil && ddlCommands.Len() > 0 {
+	if err != nil && ddlCommands.Len() > 0 && !LocalDB(ctx) {
 		_ = c.removeLastChange()
 	}
 	return res, err
@@ -822,7 +824,7 @@ func (c *Conn) BeginTx(ctx context.Context, opts driver.TxOptions) (tx driver.Tx
 	if !LocalDB(ctx) {
 		_ = c.ensureRedirectSession()
 	}
-	if c.redirectToGrpc(true) {
+	if !LocalDB(ctx) && c.redirectToGrpc(true) {
 		setOperationRoute(ctx, "leader_grpc")
 		res, err := c.sendRedirectRequest(ctx, &sqlv1.QueryRequest{
 			Type:          sqlv1.QueryType_QUERY_TYPE_EXEC_UPDATE,

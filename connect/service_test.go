@@ -130,10 +130,13 @@ func (c *svcMockConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, err
 	return svcMockTx{}, nil
 }
 
-func (c *svcMockConn) ExecContext(_ context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
+func (c *svcMockConn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
 	c.state.mu.Lock()
 	defer c.state.mu.Unlock()
 	c.state.queries = append(c.state.queries, q)
+	if strings.Contains(q, TwoPhaseCommitTransactionTable) && !LocalDB(ctx) {
+		return nil, errors.New("expected LocalDB(ctx) == true for 2PC transaction table exec: " + q)
+	}
 	if strings.HasPrefix(q, "CREATE TABLE IF NOT EXISTS "+TwoPhaseCommitTransactionTable) {
 		if c.state.txState == nil {
 			c.state.txState = make(map[string]string)
@@ -167,11 +170,14 @@ func (c *svcMockConn) ExecContext(_ context.Context, q string, args []driver.Nam
 	return svcMockResult{affected: 1}, nil
 }
 
-func (c *svcMockConn) QueryContext(_ context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
+func (c *svcMockConn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
 	c.state.mu.Lock()
 	defer c.state.mu.Unlock()
 	c.state.queries = append(c.state.queries, q)
 	if strings.Contains(q, TwoPhaseCommitTransactionTable) {
+		if !LocalDB(ctx) {
+			return nil, errors.New("expected LocalDB(ctx) == true for 2PC transaction table query: " + q)
+		}
 		if c.state.txState == nil {
 			return nil, errors.New("no such table: " + TwoPhaseCommitTransactionTable)
 		}

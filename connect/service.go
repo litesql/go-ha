@@ -19,6 +19,23 @@ import (
 // TwoPhaseCommitTransactionTable stores local commit transactions for idempotency.
 const TwoPhaseCommitTransactionTable = "ha_2pc_transactions"
 
+type localDBContextKey struct{}
+
+// ContextLocalDB marks ctx so go-ha executes queries and updates directly on
+// the local database without triggering replication, leader redirection, or 2PC.
+func ContextLocalDB(ctx context.Context, useLocalDB bool) context.Context {
+	return context.WithValue(ctx, localDBContextKey{}, useLocalDB)
+}
+
+// LocalDB reports whether ctx targets the local database directly.
+func LocalDB(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	localDB, ok := ctx.Value(localDBContextKey{}).(bool)
+	return ok && localDB
+}
+
 type Service struct {
 	sqlv1connect.UnimplementedDatabaseServiceHandler
 	DBProvider                    DBProvider
@@ -686,6 +703,7 @@ func (s *Service) ChangeSet(ctx context.Context, stream sqlv1connect.DatabaseSer
 		locked        bool
 		tableEnsured  bool
 	)
+	localCtx := ContextLocalDB(ctx, true)
 	unlockIfHeld := func() {
 		if locked && hadb != nil {
 			hadb.Mutex().Unlock()
@@ -702,7 +720,7 @@ func (s *Service) ChangeSet(ctx context.Context, stream sqlv1connect.DatabaseSer
 		if tableEnsured {
 			return nil
 		}
-		_, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS `+TwoPhaseCommitTransactionTable+` (transaction_id TEXT PRIMARY KEY, state TEXT NOT NULL, updated_at INTEGER)`)
+		_, err := db.ExecContext(localCtx, `CREATE TABLE IF NOT EXISTS `+TwoPhaseCommitTransactionTable+` (transaction_id TEXT PRIMARY KEY, state TEXT NOT NULL, updated_at INTEGER)`)
 		if err == nil {
 			tableEnsured = true
 		}
@@ -770,7 +788,7 @@ func (s *Service) ChangeSet(ctx context.Context, stream sqlv1connect.DatabaseSer
 				return err
 			}
 			var state string
-			err := db.QueryRowContext(ctx, `SELECT state FROM `+TwoPhaseCommitTransactionTable+` WHERE transaction_id = ?`, req.TransactionId).Scan(&state)
+			err := db.QueryRowContext(localCtx, `SELECT state FROM `+TwoPhaseCommitTransactionTable+` WHERE transaction_id = ?`, req.TransactionId).Scan(&state)
 			if errors.Is(err, sql.ErrNoRows) {
 				state = ""
 			} else if err != nil {
@@ -832,7 +850,7 @@ func (s *Service) ChangeSet(ctx context.Context, stream sqlv1connect.DatabaseSer
 				}
 				continue
 			}
-			conn, tx, err = worker.Prepare(ctx, db)
+			conn, tx, err = worker.Prepare(localCtx, db)
 			if err != nil {
 				if tx != nil {
 					err = errors.Join(err, tx.Rollback())
@@ -867,14 +885,14 @@ func (s *Service) ChangeSet(ctx context.Context, stream sqlv1connect.DatabaseSer
 			}
 			if tx == nil {
 				var state string
-				if queryErr := db.QueryRowContext(ctx, `SELECT state FROM `+TwoPhaseCommitTransactionTable+` WHERE transaction_id = ?`, req.TransactionId).Scan(&state); queryErr == nil && state == "COMMITTED" {
+				if queryErr := db.QueryRowContext(localCtx, `SELECT state FROM `+TwoPhaseCommitTransactionTable+` WHERE transaction_id = ?`, req.TransactionId).Scan(&state); queryErr == nil && state == "COMMITTED" {
 					unlockIfHeld()
 					if err := stream.Send(&sqlv1.ChangeSetResponse{TransactionId: req.TransactionId, State: sqlv1.TransactionState_TRANSACTION_STATE_COMMITTED}); err != nil {
 						return err
 					}
 					continue
 				}
-				conn, tx, err = worker.Prepare(ctx, db)
+				conn, tx, err = worker.Prepare(localCtx, db)
 				if err != nil {
 					if tx != nil {
 						_ = tx.Rollback()
@@ -901,9 +919,9 @@ func (s *Service) ChangeSet(ctx context.Context, stream sqlv1connect.DatabaseSer
 			}
 			if tx != nil {
 				nowNs := time.Now().UnixNano()
-				_, err = tx.ExecContext(ctx, `UPDATE `+TwoPhaseCommitTransactionTable+` SET state = 'COMMITTED', updated_at = ? WHERE transaction_id = ?`, nowNs, transactionID)
+				_, err = tx.ExecContext(localCtx, `UPDATE `+TwoPhaseCommitTransactionTable+` SET state = 'COMMITTED', updated_at = ? WHERE transaction_id = ?`, nowNs, transactionID)
 				if err != nil && strings.Contains(strings.ToLower(err.Error()), "no such column") {
-					_, err = tx.ExecContext(ctx, `UPDATE `+TwoPhaseCommitTransactionTable+` SET state = 'COMMITTED' WHERE transaction_id = ?`, transactionID)
+					_, err = tx.ExecContext(localCtx, `UPDATE `+TwoPhaseCommitTransactionTable+` SET state = 'COMMITTED' WHERE transaction_id = ?`, transactionID)
 				}
 				if err == nil {
 					err = tx.Commit()
@@ -971,7 +989,7 @@ func PruneTwoPhaseTransactions(ctx context.Context, db *sql.DB, cutoff time.Time
 	if db == nil {
 		return 0, errors.New("database is nil")
 	}
-	res, err := db.ExecContext(ctx,
+	res, err := db.ExecContext(ContextLocalDB(ctx, true),
 		`DELETE FROM `+TwoPhaseCommitTransactionTable+` WHERE state = 'COMMITTED' AND updated_at > 0 AND updated_at < ?`,
 		cutoff.UnixNano(),
 	)

@@ -349,7 +349,7 @@ func NewConnector(dsn string, drv driver.Driver, connHooksFactory ConnHooksFacto
 			c.closers = append(c.closers, natsSub)
 		}
 		if c.snapshotter == nil {
-			natsSnap, err := NewNATSSnapshotter(context.Background(), natsConn, c.replicas, c.replicationStream, c.db, backupFn, c.snapshotInterval, c.subscriber, c.replicationID)
+			natsSnap, err := NewNATSSnapshotter(context.Background(), natsConn, c.replicas, c.replicationStream, c.db, c.backupFn, c.snapshotInterval, c.subscriber, c.replicationID)
 			if err != nil {
 				return nil, fmt.Errorf("failed to create NATS snapshotter: %w", err)
 			}

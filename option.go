@@ -144,6 +144,14 @@ func WithMetadataRetention(ttl time.Duration) Option {
 	}
 }
 
+func WithBackupFn(fn BackupFn) Option {
+	return func(c *Connector) {
+		if fn != nil {
+			c.backupFn = fn
+		}
+	}
+}
+
 func WithReplicas(replicas int) Option {
 	return func(c *Connector) {
 		c.replicas = replicas

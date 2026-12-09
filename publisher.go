@@ -917,6 +917,7 @@ func (p *OutboxPublisher) BindLocalDB(db *sql.DB) error {
 	}
 	if _, err := db.ExecContext(context.Background(),
 		`CREATE TABLE IF NOT EXISTS `+OutboxTable+` (
+		    rowid INTEGER PRIMARY KEY,
 			subject TEXT, 
 			changeset JSONB, 
 			timestamp DATETIME
@@ -1113,6 +1114,7 @@ func (tx *preparedOutboxCommit) RecordCommitDecision(ctx context.Context, write 
 
 	tx.publisher.once.Do(func() {
 		err := write(ctx, `CREATE TABLE IF NOT EXISTS `+OutboxTable+` (
+		    rowid INTEGER PRIMARY KEY,
 			subject TEXT, 
 			changeset JSONB, 
 			timestamp DATETIME

@@ -456,7 +456,7 @@ func NewConnector(dsn string, drv driver.Driver, connHooksFactory ConnHooksFacto
 					localDB.Close()
 					return nil, fmt.Errorf("bind two-phase commit local database: %w", err)
 				}
-				c.closers = append(c.closers, localDB)
+				c.closers = slices.Insert(c.closers, 0, io.Closer(localDB))
 			}
 		} else {
 			if !c.forcePublishBeforeStart {
@@ -516,7 +516,7 @@ func NewConnector(dsn string, drv driver.Driver, connHooksFactory ConnHooksFacto
 						_ = localDB.Close()
 						return
 					default:
-						c.closers = append(c.closers, localDB)
+						c.closers = slices.Insert(c.closers, 0, io.Closer(localDB))
 					}
 					c.stateMu.Unlock()
 				}
@@ -592,7 +592,7 @@ func (c *Connector) Start(db *sql.DB) error {
 			return fmt.Errorf("bind two-phase commit local database: %w", err)
 		}
 		c.stateMu.Lock()
-		c.closers = append(c.closers, localDB)
+		c.closers = slices.Insert(c.closers, 0, io.Closer(localDB))
 		c.stateMu.Unlock()
 	}
 	if db != nil {

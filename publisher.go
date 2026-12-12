@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"math/rand/v2"
 	"net/url"
 	"strconv"
 	"strings"
@@ -885,6 +886,7 @@ type OutboxPublisher struct {
 	dbMu      sync.RWMutex
 	close     chan struct{}
 	notifyCh  chan struct{}
+	wg        sync.WaitGroup
 	once      sync.Once
 	closeOnce sync.Once
 }
@@ -893,6 +895,30 @@ type OutboxPublisher struct {
 const OutboxTable = "ha_outbox"
 
 const outboxRelayBatchSize = 100
+
+var lastOutboxSeqNano atomic.Int64
+
+// nextOutboxIDAndSeq returns a strictly monotonic nanosecond sequence (preserving commit
+// order across concurrent goroutines) and a positive 63-bit rowid with 15 random high bits
+// so concurrent writers neither invoke OP_NewRowid (MAX(rowid)+1) nor collide on one leaf page.
+func nextOutboxIDAndSeq() (rowid int64, seqNano int64) {
+	now := time.Now().UnixNano()
+	for {
+		prev := lastOutboxSeqNano.Load()
+		next := now
+		if next <= prev {
+			next = prev + 1
+		}
+		if lastOutboxSeqNano.CompareAndSwap(prev, next) {
+			seqNano = next
+			break
+		}
+	}
+	shardPrefix := uint64(rand.UintN(1 << 15)) // bits 62..48 (keeps sign bit 0)
+	low48 := uint64(seqNano) & ((uint64(1) << 48) - 1)
+	rowid = int64((shardPrefix << 48) | low48)
+	return rowid, seqNano
+}
 
 type preparedOutboxCommit struct {
 	cs        *ChangeSet
@@ -906,9 +932,18 @@ func NewOutboxPublisher(publisher Publisher, subject string) *OutboxPublisher {
 		close:     make(chan struct{}),
 		notifyCh:  make(chan struct{}, 1),
 	}
+	pub.wg.Add(1)
 	go pub.start()
 	return pub
 }
+
+const createOutboxTableSQL = `CREATE TABLE IF NOT EXISTS ` + OutboxTable + ` (
+        rowid INTEGER PRIMARY KEY,
+        subject TEXT,
+        changeset JSONB,
+        timestamp INTEGER
+    );
+    DROP INDEX IF EXISTS idx_` + OutboxTable + `_subject_ts;`
 
 // BindLocalDB configures the origin database used to persist outbox records.
 func (p *OutboxPublisher) BindLocalDB(db *sql.DB) error {
@@ -916,13 +951,7 @@ func (p *OutboxPublisher) BindLocalDB(db *sql.DB) error {
 		return errors.New("local database is required for outbox publisher")
 	}
 	if _, err := db.ExecContext(context.Background(),
-		`CREATE TABLE IF NOT EXISTS `+OutboxTable+` (
-		    rowid INTEGER PRIMARY KEY,
-			subject TEXT, 
-			changeset JSONB, 
-			timestamp DATETIME
-		);
-		CREATE INDEX IF NOT EXISTS idx_`+OutboxTable+`_subject_ts ON `+OutboxTable+`(subject, timestamp, rowid)`); err != nil {
+		createOutboxTableSQL); err != nil {
 		return fmt.Errorf("create outbox table: %w", err)
 	}
 	p.dbMu.Lock()
@@ -992,19 +1021,31 @@ func (p *OutboxPublisher) Close() error {
 			close(p.close)
 		}
 	})
+	p.wg.Wait()
 	return nil
 }
 
+func (p *OutboxPublisher) isClosed() bool {
+	select {
+	case <-p.close:
+		return true
+	default:
+		return false
+	}
+}
+
 func (p *OutboxPublisher) start() {
+	defer p.wg.Done()
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 	for {
+		if p.isClosed() {
+			return
+		}
 		if p.getLocalDB() != nil {
 			for p.relayBatch() {
-				select {
-				case <-p.close:
+				if p.isClosed() {
 					return
-				default:
 				}
 			}
 		}
@@ -1028,12 +1069,15 @@ func (p *OutboxPublisher) relayBatch() bool {
 	if db == nil {
 		return false
 	}
+	if p.isClosed() {
+		return false
+	}
 	rows, err := db.Query(
-		fmt.Sprintf("SELECT rowid, changeset FROM `%s` WHERE subject = ? ORDER BY timestamp, rowid LIMIT %d", OutboxTable, outboxRelayBatchSize),
+		fmt.Sprintf("SELECT rowid, changeset FROM `%s` WHERE subject = ? ORDER BY timestamp ASC, rowid ASC LIMIT %d", OutboxTable, outboxRelayBatchSize),
 		p.subject,
 	)
 	if err != nil {
-		if !errors.Is(err, sql.ErrNoRows) {
+		if !errors.Is(err, sql.ErrNoRows) && !p.isClosed() {
 			slog.Error("outbox publisher relay query", "error", err)
 		}
 		return false
@@ -1107,24 +1151,23 @@ func (tx *preparedOutboxCommit) RecordCommitDecision(ctx context.Context, write 
 	if write == nil {
 		return errors.New("outbox writer is required")
 	}
+	rowid, seqNano := nextOutboxIDAndSeq()
+	tx.cs.Timestamp = seqNano
 	changeset, err := json.Marshal(tx.cs)
 	if err != nil {
 		return err
 	}
 
 	tx.publisher.once.Do(func() {
-		err := write(ctx, `CREATE TABLE IF NOT EXISTS `+OutboxTable+` (
-		    rowid INTEGER PRIMARY KEY,
-			subject TEXT, 
-			changeset JSONB, 
-			timestamp DATETIME
-		);
-		CREATE INDEX IF NOT EXISTS idx_`+OutboxTable+`_subject_ts ON `+OutboxTable+`(subject, timestamp, rowid)`)
-		if err != nil {
+		if err := write(ctx, createOutboxTableSQL); err != nil {
 			slog.Error("outbox publisher create table", "error", err)
 		}
 	})
-	return write(ctx, `INSERT INTO `+OutboxTable+`(subject, changeset, timestamp) VALUES(?, ?, ?)`, tx.publisher.subject, string(changeset), time.Now())
+	return write(
+		ctx,
+		`INSERT INTO `+OutboxTable+`(rowid, subject, changeset, timestamp) VALUES(?, ?, ?, ?)`,
+		rowid, tx.publisher.subject, string(changeset), seqNano,
+	)
 }
 
 func (tx *preparedOutboxCommit) Commit(ctx context.Context) error {
@@ -1137,8 +1180,9 @@ func (tx *preparedOutboxCommit) Abort() error {
 }
 
 func (tx *preparedOutboxCommit) ResolveCommit(ctx context.Context) (bool, error) {
-	tx.publisher.signalRelay()
-	return true, nil
+	// The outbox INSERT runs inside the same local SQLite transaction that failed Commit()
+	// and was rolled back, so the transaction was not committed.
+	return false, nil
 }
 
 func (tx *preparedOutboxCommit) Close() {}

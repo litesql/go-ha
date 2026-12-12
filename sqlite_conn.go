@@ -1112,8 +1112,8 @@ func (tx *txLocal) Commit() (retErr error) {
 		setOperationRoute(resolveCtx, "two_phase_commit")
 		committed, resolveErr := prepared.ResolveCommit(resolveCtx)
 		finishResolve(resolveErr)
+		tx.c.clearChangeSet()
 		if committed {
-			tx.c.clearChangeSet()
 			notifyLocalChangeSet(tx.c.connector.interceptor, cs)
 			publishChangeSetCDC(tx.c.connector, cs)
 			if resolveErr != nil {
@@ -1123,6 +1123,7 @@ func (tx *txLocal) Commit() (retErr error) {
 		}
 		return errors.Join(err, resolveErr)
 	}
+
 	tx.c.clearChangeSet()
 	notifyLocalChangeSet(tx.c.connector.interceptor, cs)
 	commitCtx, finishCommit := tx.c.telemetry.startOperation(ctx, "transaction.2pc.commit")

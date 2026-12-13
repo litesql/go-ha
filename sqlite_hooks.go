@@ -27,6 +27,7 @@ type SQLiteHooksAdapter interface {
 	WrapConn(c driver.Conn, connector *Connector) (SQLiteConn, error)
 	EnableHooks(conn SQLiteConn, cb HookCallbacks)
 	DisableHooks(conn SQLiteConn)
+	NoHooksConnector(dsn string) (driver.Connector, error)
 }
 
 type sqliteHooksProvider struct {
@@ -35,6 +36,10 @@ type sqliteHooksProvider struct {
 
 func NewSQLiteHooksProvider(adapter SQLiteHooksAdapter) ConnHooksProvider {
 	return &sqliteHooksProvider{adapter: adapter}
+}
+
+func (p *sqliteHooksProvider) NoHooksConnector(dsn string) (driver.Connector, error) {
+	return p.adapter.NoHooksConnector(dsn)
 }
 
 func (p *sqliteHooksProvider) RegisterHooks(c driver.Conn, connector *Connector) (driver.Conn, error) {

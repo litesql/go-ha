@@ -347,6 +347,15 @@ func TestConnectorLookupNormalizationAndShutdownRaceSafety(t *testing.T) {
 
 type noopHooksProvider struct{}
 
+func (noopHooksProvider) NoHooksConnector(dsn string) (driver.Connector, error) {
+	return &noopConnector{}, nil
+}
+
+type noopConnector struct{}
+
+func (noopConnector) Connect(context.Context) (driver.Conn, error) { return nil, nil }
+func (noopConnector) Driver() driver.Driver                        { return nil }
+
 func (noopHooksProvider) RegisterHooks(c driver.Conn, _ *Connector) (driver.Conn, error) {
 	return c, nil
 }
@@ -546,6 +555,9 @@ func (testMemHooksAdapter) WrapConn(c driver.Conn, _ *Connector) (SQLiteConn, er
 }
 func (testMemHooksAdapter) EnableHooks(SQLiteConn, HookCallbacks) {}
 func (testMemHooksAdapter) DisableHooks(SQLiteConn)               {}
+func (testMemHooksAdapter) NoHooksConnector(dsn string) (driver.Connector, error) {
+	return nil, nil
+}
 
 type testMemSQLiteConn struct {
 	driver.Conn

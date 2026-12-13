@@ -96,6 +96,8 @@ type Connector struct {
 	obsLagCachedAt time.Time
 	obsLagErr      string
 
+	noHooksConnector driver.Connector
+
 	closeCh   chan struct{}
 	closeOnce sync.Once
 	closers   []io.Closer
@@ -254,6 +256,10 @@ func NewConnector(dsn string, drv driver.Driver, connHooksFactory ConnHooksFacto
 	// Initialize connection hooks provider before constructing subscribers so
 	// both DBSubscriber and NATSSubscriber receive a non-nil ConnProvider.
 	c.connHooksProvider = connHooksFactory()
+	c.noHooksConnector, err = c.connHooksProvider.NoHooksConnector(dsn)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create no-hooks connector: %w", err)
+	}
 
 	if natsConn != nil && c.publisher == nil {
 		streamConfig := jetstream.StreamConfig{
@@ -308,10 +314,11 @@ func NewConnector(dsn string, drv driver.Driver, connHooksFactory ConnHooksFacto
 			return nil, fmt.Errorf("failed to get database filename: %w", err)
 		}
 
-		historyDB := sql.OpenDB(&noHooksConnector{
-			driver: drv,
-			dsn:    "file:" + filepath.Join(filepath.Dir(filename), strings.TrimSuffix(c.replicationID, ".db")+"_history.db"),
-		})
+		connector, err := c.connHooksProvider.NoHooksConnector("file:" + filepath.Join(filepath.Dir(filename), strings.TrimSuffix(c.replicationID, ".db")+"_history.db"))
+		if err != nil {
+			return nil, fmt.Errorf("failed to create no-hooks connector: %w", err)
+		}
+		historyDB := sql.OpenDB(connector)
 		c.closers = append(c.closers, historyDB)
 
 		_, err = historyDB.Exec(`PRAGMA journal_mode=WAL; 
@@ -451,7 +458,7 @@ func NewConnector(dsn string, drv driver.Driver, connHooksFactory ConnHooksFacto
 				c.snapshotter.Start()
 			}
 			if binder, ok := c.publisher.(interface{ BindLocalDB(*sql.DB) error }); ok {
-				localDB := sql.OpenDB(&noHooksConnector{driver: c.driver, dsn: c.dsn})
+				localDB := sql.OpenDB(c.noHooksConnector)
 				if err := binder.BindLocalDB(localDB); err != nil {
 					localDB.Close()
 					return nil, fmt.Errorf("bind two-phase commit local database: %w", err)
@@ -503,7 +510,7 @@ func NewConnector(dsn string, drv driver.Driver, connHooksFactory ConnHooksFacto
 					c.snapshotter.Start()
 				}
 				if binder, ok := pub.(interface{ BindLocalDB(*sql.DB) error }); ok {
-					localDB := sql.OpenDB(&noHooksConnector{driver: c.driver, dsn: c.dsn})
+					localDB := sql.OpenDB(c.noHooksConnector)
 					if err := binder.BindLocalDB(localDB); err != nil {
 						localDB.Close()
 						slog.Error("bind two-phase commit local database failed", "error", err)
@@ -586,7 +593,7 @@ func (c *Connector) Start(db *sql.DB) error {
 	c.stateMu.Unlock()
 
 	if binder, ok := pub.(interface{ BindLocalDB(*sql.DB) error }); ok {
-		localDB := sql.OpenDB(&noHooksConnector{driver: c.driver, dsn: c.dsn})
+		localDB := sql.OpenDB(c.noHooksConnector)
 		if err := binder.BindLocalDB(localDB); err != nil {
 			localDB.Close()
 			return fmt.Errorf("bind two-phase commit local database: %w", err)
@@ -953,19 +960,6 @@ func (c *Connector) DisableHooks(conn *sql.Conn) error {
 
 func (c *Connector) EnableHooks(conn *sql.Conn) error {
 	return c.connHooksProvider.EnableHooks(conn)
-}
-
-type noHooksConnector struct {
-	driver driver.Driver
-	dsn    string
-}
-
-func (c *noHooksConnector) Driver() driver.Driver {
-	return c.driver
-}
-
-func (c *noHooksConnector) Connect(ctx context.Context) (driver.Conn, error) {
-	return c.driver.Open(c.dsn)
 }
 
 func filenameFromDSN(dsn string) string {

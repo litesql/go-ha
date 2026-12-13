@@ -33,6 +33,15 @@ func RunResilienceSuite(t *testing.T, driverName string) {
 
 type resilienceHooks struct{}
 
+func (resilienceHooks) NoHooksConnector(dsn string) (driver.Connector, error) {
+	return &resilienceConnector{}, nil
+}
+
+type resilienceConnector struct{}
+
+func (resilienceConnector) Connect(context.Context) (driver.Conn, error) { return nil, nil }
+func (resilienceConnector) Driver() driver.Driver                        { return nil }
+
 func (resilienceHooks) RegisterHooks(conn driver.Conn, _ *ha.Connector) (driver.Conn, error) {
 	return conn, nil
 }

@@ -443,6 +443,10 @@ type connectorHooksProvider struct {
 	connector *ha.Connector
 }
 
+func (p connectorHooksProvider) NoHooksConnector(dsn string) (driver.Connector, error) {
+	return p.connector, nil
+}
+
 func (p connectorHooksProvider) RegisterHooks(conn driver.Conn, _ *ha.Connector) (driver.Conn, error) {
 	return conn, nil
 }

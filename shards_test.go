@@ -194,6 +194,19 @@ func setupTestShards(t *testing.T, prefix string, shardData [][]shardFakeRow) (*
 	return drv, stores
 }
 
+type noHooksConnector struct {
+	driver driver.Driver
+	dsn    string
+}
+
+func (c *noHooksConnector) Driver() driver.Driver {
+	return c.driver
+}
+
+func (c *noHooksConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	return c.driver.Open(c.dsn)
+}
+
 func rawShardQueryer(conn *sql.Conn) (driver.QueryerContext, error) {
 	var q driver.QueryerContext
 	err := conn.Raw(func(dc any) error {

@@ -38,6 +38,7 @@ type ConnHooksProvider interface {
 	RegisterHooks(driver.Conn, *Connector) (driver.Conn, error)
 	DisableHooks(*sql.Conn) error
 	EnableHooks(*sql.Conn) error
+	NoHooksConnector(string) (driver.Connector, error)
 }
 
 type TxSeqTracker interface {

@@ -196,6 +196,14 @@ func LocalDB(ctx context.Context) bool {
 	return haconnect.LocalDB(ctx)
 }
 
+func isSQLiteBusyError(err error) bool {
+	return haconnect.IsSQLiteBusyError(err)
+}
+
+func sleepBusyBackoff(ctx context.Context, attempt int) error {
+	return haconnect.SleepBusyBackoff(ctx, attempt)
+}
+
 func LatestSnapshot(ctx context.Context, dsn string, options ...Option) (sequence uint64, reader io.ReadCloser, err error) {
 	if len(options) == 0 {
 		connector, ok := LookupConnector(dsn)

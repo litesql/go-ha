@@ -1,6 +1,7 @@
 package ha
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"database/sql"
@@ -11,6 +12,7 @@ import (
 	"log/slog"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -338,34 +340,78 @@ func (c *Conn) ExecContext(ctx context.Context, query string, args []driver.Name
 			}
 		}
 	}
-	if ddlCommands.Len() > 0 {
-		ClearTableSchemaCache(c.connector.ReplicationID())
-		if !LocalDB(ctx) {
-			if err := c.addSQLChange(ddlCommands.String(), nil); err != nil {
+	ddlSQL := ddlCommands.String()
+
+	if c.connector.ProxiedDB() != nil && modifies && !LocalDB(ctx) {
+		if ddlSQL != "" {
+			ClearTableSchemaCache(c.connector.ReplicationID())
+			if err := c.addSQLChange(ddlSQL, nil); err != nil {
 				return nil, err
 			}
 		}
-	}
-	var (
-		res driver.Result
-		err error
-	)
-	if c.connector.ProxiedDB() != nil && modifies && !LocalDB(ctx) {
 		setOperationRoute(ctx, "proxied_db")
-		res, err = c.proxiedQuerierExecer().ExecContext(ctx, query, toSqlValues(args)...)
-		if err == nil {
+		res, err := c.proxiedQuerierExecer().ExecContext(ctx, query, toSqlValues(args)...)
+		if err != nil && ddlSQL != "" {
+			_ = c.removeLastChange()
+		} else if err == nil {
 			c.updateProxiedPosition(ctx)
 		}
-	} else if modifies && !c.activeTransaction && !LocalDB(ctx) && c.twoPhaseEnabled() {
+		return res, err
+	}
+
+	if c.activeTransaction || LocalDB(ctx) {
+		prevLen := 0
+		if c.changeSet != nil {
+			prevLen = len(c.changeSet.Changes)
+		}
+		if ddlSQL != "" {
+			ClearTableSchemaCache(c.connector.ReplicationID())
+			if !LocalDB(ctx) {
+				if err := c.addSQLChange(ddlSQL, nil); err != nil {
+					return nil, err
+				}
+			}
+		}
+		res, err := c.baseExecContext(ctx, query, args)
+		if err != nil && !LocalDB(ctx) && c.changeSet != nil && len(c.changeSet.Changes) > prevLen {
+			c.changeSet.Changes = c.changeSet.Changes[:prevLen]
+		}
+		return res, err
+	}
+
+	if modifies && c.twoPhaseEnabled() {
 		setOperationRoute(ctx, "local_2pc")
-		res, err = c.execLocalTwoPhase(ctx, query, args)
-	} else {
-		res, err = c.baseExecContext(ctx, query, args)
+		return c.execLocalTwoPhaseWithDDL(ctx, query, args, ddlSQL)
 	}
-	if err != nil && ddlCommands.Len() > 0 && !LocalDB(ctx) {
-		_ = c.removeLastChange()
+
+	maxAttempts := 1
+	if c.isMultiwriter() {
+		maxAttempts = haconnect.DefaultMaxRetries
 	}
-	return res, err
+	for attempt := range maxAttempts {
+		if attempt > 0 {
+			c.clearChangeSet()
+		}
+		if ddlSQL != "" {
+			ClearTableSchemaCache(c.connector.ReplicationID())
+			if err := c.addSQLChange(ddlSQL, nil); err != nil {
+				return nil, err
+			}
+		}
+		res, err := c.baseExecContext(ctx, query, args)
+		if err == nil {
+			return res, nil
+		}
+		c.clearChangeSet()
+		if attempt+1 < maxAttempts && ctx.Err() == nil && isSQLiteBusyError(err) {
+			if backoffErr := sleepBusyBackoff(ctx, attempt); backoffErr != nil {
+				return nil, backoffErr
+			}
+			continue
+		}
+		return nil, err
+	}
+	return nil, context.Canceled
 }
 
 func (c *Conn) Exec(query string, args []driver.Value) (driver.Result, error) {
@@ -535,6 +581,34 @@ func (c *Conn) twoPhaseEnabled() bool {
 	return ok
 }
 
+func (c *Conn) isMultiwriter() bool {
+	if c == nil || c.connector == nil {
+		return false
+	}
+	if !c.connector.multiwriterChecked.Load() && !c.activeTransaction && c.SQLiteConn != nil {
+		c.connector.detectMultiwriterOnConn(c.Context(), c.SQLiteConn)
+	}
+	return c.connector.IsMultiwriter()
+}
+
+func isLocalAtomicTwoPhasePublisher(pub Publisher) bool {
+	for pub != nil {
+		switch p := pub.(type) {
+		case *OutboxPublisher:
+			return true
+		case *telemetryTwoPhaseCommitPublisher:
+			pub = p.publisher
+		case *telemetryPublisher:
+			pub = p.publisher
+		case *delayedStartPublisher:
+			pub = p.pub
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 func isTransactionControl(stmt *Statement) bool {
 	switch stmt.Type() {
 	case TypeBegin, TypeCommit, TypeRollback, TypeSavepoint, TypeRelease:
@@ -559,44 +633,349 @@ func (c *Conn) recoverTwoPhase(ctx context.Context) (retErr error) {
 }
 
 func (c *Conn) execLocalTwoPhase(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	if err := c.recoverTwoPhase(ctx); err != nil {
-		return nil, err
+	return c.execLocalTwoPhaseWithDDL(ctx, query, args, "")
+}
+
+func (c *Conn) execLocalTwoPhaseWithDDL(ctx context.Context, query string, args []driver.NamedValue, ddlSQL string) (driver.Result, error) {
+	multiwriter := c.isMultiwriter()
+	localAtomic := isLocalAtomicTwoPhasePublisher(c.connector.Publisher())
+	maxAttempts := 1
+	if multiwriter {
+		maxAttempts = haconnect.DefaultMaxRetries
 	}
-	tx, err := c.SQLiteConn.BeginTx(ctx, driver.TxOptions{})
-	if err != nil {
-		return nil, err
-	}
-	c.activeTransaction = true
-	res, err := c.baseExecContext(ctx, query, args)
-	if err != nil {
+
+	for attempt := range maxAttempts {
+		if attempt > 0 {
+			c.clearChangeSet()
+		}
+		if ddlSQL != "" {
+			ClearTableSchemaCache(c.connector.ReplicationID())
+			if err := c.addSQLChange(ddlSQL, nil); err != nil {
+				return nil, err
+			}
+		}
+		if err := c.recoverTwoPhase(ctx); err != nil {
+			c.clearChangeSet()
+			if attempt+1 < maxAttempts && ctx.Err() == nil && isSQLiteBusyError(err) {
+				if backoffErr := sleepBusyBackoff(ctx, attempt); backoffErr != nil {
+					return nil, backoffErr
+				}
+				continue
+			}
+			return nil, err
+		}
+		tx, err := c.SQLiteConn.BeginTx(ctx, driver.TxOptions{})
+		if err != nil {
+			c.clearChangeSet()
+			if attempt+1 < maxAttempts && ctx.Err() == nil && isSQLiteBusyError(err) {
+				if backoffErr := sleepBusyBackoff(ctx, attempt); backoffErr != nil {
+					return nil, backoffErr
+				}
+				continue
+			}
+			return nil, err
+		}
+		c.activeTransaction = true
+		res, err := c.baseExecContext(ctx, query, args)
+		if err != nil {
+			c.activeTransaction = false
+			rbErr := tx.Rollback()
+			c.clearChangeSet()
+			if attempt+1 < maxAttempts && ctx.Err() == nil && isSQLiteBusyError(err) {
+				if backoffErr := sleepBusyBackoff(ctx, attempt); backoffErr != nil {
+					return nil, backoffErr
+				}
+				continue
+			}
+			return nil, errors.Join(err, rbErr)
+		}
+		commitErr := (&txLocal{Tx: tx, c: c, ctx: ctx}).Commit()
+		if commitErr == nil {
+			return res, nil
+		}
 		c.activeTransaction = false
-		return nil, errors.Join(err, tx.Rollback())
+		c.clearChangeSet()
+		if localAtomic && attempt+1 < maxAttempts && ctx.Err() == nil && isSQLiteBusyError(commitErr) {
+			if backoffErr := sleepBusyBackoff(ctx, attempt); backoffErr != nil {
+				return nil, backoffErr
+			}
+			continue
+		}
+		return nil, commitErr
 	}
-	if err := (&txLocal{Tx: tx, c: c, ctx: ctx}).Commit(); err != nil {
-		return nil, err
-	}
-	return res, nil
+	return nil, context.Canceled
 }
 
 func (c *Conn) queryLocal(ctx context.Context, query string, args []driver.NamedValue, modifies bool) (driver.Rows, error) {
-	if !modifies || c.activeTransaction || !c.twoPhaseEnabled() || LocalDB(ctx) {
+	if c.activeTransaction || LocalDB(ctx) {
 		return c.baseQueryContext(ctx, query, args)
 	}
+	multiwriter := c.isMultiwriter()
+	if !modifies {
+		maxAttempts := 1
+		if multiwriter {
+			maxAttempts = haconnect.DefaultMaxRetries
+		}
+		for attempt := range maxAttempts {
+			rows, err := c.baseQueryContext(ctx, query, args)
+			if err == nil {
+				return rows, nil
+			}
+			if attempt+1 < maxAttempts && ctx.Err() == nil && isSQLiteBusyError(err) {
+				if backoffErr := sleepBusyBackoff(ctx, attempt); backoffErr != nil {
+					return nil, backoffErr
+				}
+				continue
+			}
+			return nil, err
+		}
+		return nil, context.Canceled
+	}
+
+	if !c.twoPhaseEnabled() {
+		if !multiwriter {
+			return c.baseQueryContext(ctx, query, args)
+		}
+		for attempt := range haconnect.DefaultMaxRetries {
+			c.clearChangeSet()
+			rows, err := c.baseQueryContext(ctx, query, args)
+			if err == nil {
+				mRows, mErr := materializeDriverRows(rows)
+				if mErr == nil {
+					return mRows, nil
+				}
+				err = mErr
+			}
+			c.clearChangeSet()
+			if attempt+1 < haconnect.DefaultMaxRetries && ctx.Err() == nil && isSQLiteBusyError(err) {
+				if backoffErr := sleepBusyBackoff(ctx, attempt); backoffErr != nil {
+					return nil, backoffErr
+				}
+				continue
+			}
+			return nil, err
+		}
+		return nil, context.Canceled
+	}
+
 	setOperationRoute(ctx, "local_2pc")
-	if err := c.recoverTwoPhase(ctx); err != nil {
-		return nil, err
+	localAtomic := isLocalAtomicTwoPhasePublisher(c.connector.Publisher())
+	maxAttempts := 1
+	if multiwriter {
+		maxAttempts = haconnect.DefaultMaxRetries
 	}
-	tx, err := c.SQLiteConn.BeginTx(ctx, driver.TxOptions{})
-	if err != nil {
-		return nil, err
-	}
-	c.activeTransaction = true
-	rows, err := c.baseQueryContext(ctx, query, args)
-	if err != nil {
+
+	for attempt := range maxAttempts {
+		c.clearChangeSet()
+		if err := c.recoverTwoPhase(ctx); err != nil {
+			c.clearChangeSet()
+			if attempt+1 < maxAttempts && ctx.Err() == nil && isSQLiteBusyError(err) {
+				if backoffErr := sleepBusyBackoff(ctx, attempt); backoffErr != nil {
+					return nil, backoffErr
+				}
+				continue
+			}
+			return nil, err
+		}
+		tx, err := c.SQLiteConn.BeginTx(ctx, driver.TxOptions{})
+		if err != nil {
+			c.clearChangeSet()
+			if attempt+1 < maxAttempts && ctx.Err() == nil && isSQLiteBusyError(err) {
+				if backoffErr := sleepBusyBackoff(ctx, attempt); backoffErr != nil {
+					return nil, backoffErr
+				}
+				continue
+			}
+			return nil, err
+		}
+		c.activeTransaction = true
+		rows, err := c.baseQueryContext(ctx, query, args)
+		if err != nil {
+			c.activeTransaction = false
+			rbErr := tx.Rollback()
+			c.clearChangeSet()
+			if attempt+1 < maxAttempts && ctx.Err() == nil && isSQLiteBusyError(err) {
+				if backoffErr := sleepBusyBackoff(ctx, attempt); backoffErr != nil {
+					return nil, backoffErr
+				}
+				continue
+			}
+			return nil, errors.Join(err, rbErr)
+		}
+		mRows, mErr := materializeDriverRows(rows)
+		if mErr != nil {
+			c.activeTransaction = false
+			rbErr := tx.Rollback()
+			c.clearChangeSet()
+			if attempt+1 < maxAttempts && ctx.Err() == nil && isSQLiteBusyError(mErr) {
+				if backoffErr := sleepBusyBackoff(ctx, attempt); backoffErr != nil {
+					return nil, backoffErr
+				}
+				continue
+			}
+			return nil, errors.Join(mErr, rbErr)
+		}
+		commitErr := (&txLocal{Tx: tx, c: c, ctx: ctx}).Commit()
+		if commitErr == nil {
+			return mRows, nil
+		}
 		c.activeTransaction = false
-		return nil, errors.Join(err, tx.Rollback())
+		c.clearChangeSet()
+		if localAtomic && attempt+1 < maxAttempts && ctx.Err() == nil && isSQLiteBusyError(commitErr) {
+			if backoffErr := sleepBusyBackoff(ctx, attempt); backoffErr != nil {
+				return nil, backoffErr
+			}
+			continue
+		}
+		return nil, commitErr
 	}
-	return &twoPhaseRows{Rows: rows, tx: &txLocal{Tx: tx, c: c, ctx: ctx}}, nil
+	return nil, context.Canceled
+}
+
+type materializedNullableMeta struct {
+	nullable bool
+	ok       bool
+}
+
+type materializedResultSet struct {
+	cols     []string
+	typeName []string
+	scanType []reflect.Type
+	nullable []materializedNullableMeta
+	rows     [][]driver.Value
+}
+
+type materializedDriverRows struct {
+	sets   []materializedResultSet
+	setIdx int
+	rowIdx int
+	closed bool
+}
+
+func materializeDriverRows(rows driver.Rows) (*materializedDriverRows, error) {
+	var sets []materializedResultSet
+	for {
+		cols := slices.Clone(rows.Columns())
+		rs := materializedResultSet{
+			cols: cols,
+		}
+		if dt, ok := rows.(driver.RowsColumnTypeDatabaseTypeName); ok {
+			rs.typeName = make([]string, len(cols))
+			for i := range cols {
+				rs.typeName[i] = dt.ColumnTypeDatabaseTypeName(i)
+			}
+		}
+		if st, ok := rows.(driver.RowsColumnTypeScanType); ok {
+			rs.scanType = make([]reflect.Type, len(cols))
+			for i := range cols {
+				rs.scanType[i] = st.ColumnTypeScanType(i)
+			}
+		}
+		if nl, ok := rows.(driver.RowsColumnTypeNullable); ok {
+			rs.nullable = make([]materializedNullableMeta, len(cols))
+			for i := range cols {
+				n, okVal := nl.ColumnTypeNullable(i)
+				rs.nullable[i] = materializedNullableMeta{nullable: n, ok: okVal}
+			}
+		}
+		dest := make([]driver.Value, len(cols))
+		for {
+			err := rows.Next(dest)
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			rowCopy := make([]driver.Value, len(cols))
+			for i, v := range dest {
+				if b, ok := v.([]byte); ok && b != nil {
+					rowCopy[i] = bytes.Clone(b)
+				} else {
+					rowCopy[i] = v
+				}
+			}
+			rs.rows = append(rs.rows, rowCopy)
+		}
+		sets = append(sets, rs)
+
+		nr, ok := rows.(driver.RowsNextResultSet)
+		if !ok || !nr.HasNextResultSet() {
+			break
+		}
+		if err := nr.NextResultSet(); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			_ = rows.Close()
+			return nil, err
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return &materializedDriverRows{sets: sets}, nil
+}
+
+func (r *materializedDriverRows) Columns() []string {
+	if r.setIdx >= len(r.sets) {
+		return nil
+	}
+	return r.sets[r.setIdx].cols
+}
+
+func (r *materializedDriverRows) Close() error {
+	r.closed = true
+	return nil
+}
+
+func (r *materializedDriverRows) Next(dest []driver.Value) error {
+	if r.closed || r.setIdx >= len(r.sets) {
+		return io.EOF
+	}
+	rs := &r.sets[r.setIdx]
+	if r.rowIdx >= len(rs.rows) {
+		return io.EOF
+	}
+	copy(dest, rs.rows[r.rowIdx])
+	r.rowIdx++
+	return nil
+}
+
+func (r *materializedDriverRows) HasNextResultSet() bool {
+	return r.setIdx+1 < len(r.sets)
+}
+
+func (r *materializedDriverRows) NextResultSet() error {
+	if r.setIdx+1 >= len(r.sets) {
+		return io.EOF
+	}
+	r.setIdx++
+	r.rowIdx = 0
+	return nil
+}
+
+func (r *materializedDriverRows) ColumnTypeDatabaseTypeName(index int) string {
+	if r.setIdx < len(r.sets) && index >= 0 && index < len(r.sets[r.setIdx].typeName) {
+		return r.sets[r.setIdx].typeName[index]
+	}
+	return ""
+}
+
+func (r *materializedDriverRows) ColumnTypeScanType(index int) reflect.Type {
+	if r.setIdx < len(r.sets) && index >= 0 && index < len(r.sets[r.setIdx].scanType) && r.sets[r.setIdx].scanType[index] != nil {
+		return r.sets[r.setIdx].scanType[index]
+	}
+	return reflect.TypeOf(new(any)).Elem()
+}
+
+func (r *materializedDriverRows) ColumnTypeNullable(index int) (bool, bool) {
+	if r.setIdx < len(r.sets) && index >= 0 && index < len(r.sets[r.setIdx].nullable) {
+		m := r.sets[r.setIdx].nullable[index]
+		return m.nullable, m.ok
+	}
+	return false, false
 }
 
 type stmtRows struct {
@@ -1067,15 +1446,37 @@ func (tx *txLocal) Commit() (retErr error) {
 		tx.c.activeTransaction = false
 	}
 	if tx.c == nil || LocalDB(ctx) {
-		return tx.Tx.Commit()
+		if err := tx.Tx.Commit(); err != nil {
+			_ = tx.Tx.Rollback()
+			if tx.c != nil {
+				tx.c.clearChangeSet()
+			}
+			return err
+		}
+		if tx.c != nil {
+			tx.c.clearChangeSet()
+		}
+		return nil
 	}
 	preparer, ok := tx.c.connector.Publisher().(TwoPhaseCommitPreparer)
 	if !ok {
-		return tx.Tx.Commit()
+		if err := tx.Tx.Commit(); err != nil {
+			_ = tx.Tx.Rollback()
+			tx.c.clearChangeSet()
+			return err
+		}
+		tx.c.clearChangeSet()
+		return nil
 	}
 	cs := tx.c.snapshotChangeSet()
 	if cs == nil || len(cs.Changes) == 0 {
-		return tx.Tx.Commit()
+		if err := tx.Tx.Commit(); err != nil {
+			_ = tx.Tx.Rollback()
+			tx.c.clearChangeSet()
+			return err
+		}
+		tx.c.clearChangeSet()
+		return nil
 	}
 	setOperationRoute(ctx, "two_phase_commit")
 	prepareCtx, finishPrepare := tx.c.telemetry.startOperation(ctx, "transaction.2pc.prepare")
@@ -1083,7 +1484,9 @@ func (tx *txLocal) Commit() (retErr error) {
 	prepared, err := preparer.PrepareTwoPhaseCommit(prepareCtx, cs)
 	finishPrepare(err)
 	if err != nil {
-		return errors.Join(err, tx.Tx.Rollback())
+		rbErr := tx.Tx.Rollback()
+		tx.c.clearChangeSet()
+		return errors.Join(err, rbErr)
 	}
 	decisionCtx, finishDecision := tx.c.telemetry.startOperation(ctx, "transaction.2pc.record_decision")
 	setOperationRoute(decisionCtx, "two_phase_commit")
@@ -1104,7 +1507,9 @@ func (tx *txLocal) Commit() (retErr error) {
 		setOperationRoute(abortCtx, "two_phase_commit")
 		abortErr := prepared.Abort()
 		finishAbort(abortErr)
-		return errors.Join(err, abortErr, tx.Tx.Rollback())
+		rbErr := tx.Tx.Rollback()
+		tx.c.clearChangeSet()
+		return errors.Join(err, abortErr, rbErr)
 	}
 	if err := tx.Tx.Commit(); err != nil {
 		_ = tx.Tx.Rollback()
@@ -1150,6 +1555,7 @@ func (tx *txLocal) Rollback() (retErr error) {
 	defer func() { finish(retErr) }()
 	if tx.c != nil {
 		tx.c.activeTransaction = false
+		tx.c.clearChangeSet()
 	}
 	return tx.Tx.Rollback()
 }
@@ -1307,6 +1713,7 @@ func (c *Conn) ResetSession(ctx context.Context) error {
 	}
 	c.context = nil
 	c.activeTransaction = false
+	c.clearChangeSet()
 	c.currentWritePosition = 0
 	c.latestTransactionPosition = 0
 	c.proxiedTxExecer = nil

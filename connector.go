@@ -98,6 +98,10 @@ type Connector struct {
 
 	noHooksConnector driver.Connector
 
+	multiwriterMu      sync.Mutex
+	multiwriterChecked atomic.Bool
+	multiwriterCached  atomic.Bool
+
 	closeCh   chan struct{}
 	closeOnce sync.Once
 	closers   []io.Closer
@@ -148,6 +152,10 @@ func NewConnector(dsn string, drv driver.Driver, connHooksFactory ConnHooksFacto
 			}),
 			nats.MaxReconnects(-1),
 		},
+	}
+	if dsnHasMultiwriter(dsn) || dsnHasMultiwriter(connKey) {
+		c.multiwriterCached.Store(true)
+		c.multiwriterChecked.Store(true)
 	}
 	var cleanupOnFail []func()
 	connectorCreated := false
@@ -947,7 +955,244 @@ func (c *Connector) Connect(ctx context.Context) (driver.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !c.multiwriterChecked.Load() {
+		c.detectMultiwriterOnConn(ctx, conn)
+	}
 	return c.connHooksProvider.RegisterHooks(conn, c)
+}
+
+func (c *Connector) IsMultiwriter() bool {
+	if c == nil {
+		return false
+	}
+	if c.multiwriterChecked.Load() {
+		return c.multiwriterCached.Load()
+	}
+	c.multiwriterMu.Lock()
+	defer c.multiwriterMu.Unlock()
+	if c.multiwriterChecked.Load() {
+		return c.multiwriterCached.Load()
+	}
+	if dsnHasMultiwriter(c.dsn) || dsnHasMultiwriter(c.connectorKey) {
+		c.multiwriterCached.Store(true)
+		c.multiwriterChecked.Store(true)
+		return true
+	}
+	var rawConn driver.Conn
+	if c.noHooksConnector != nil {
+		if conn, err := c.noHooksConnector.Connect(context.Background()); err == nil && conn != nil {
+			rawConn = conn
+		}
+	}
+	if rawConn == nil && c.driver != nil {
+		if conn, err := c.driver.Open(c.dsn); err == nil && conn != nil {
+			rawConn = conn
+		}
+	}
+	if rawConn != nil {
+		isMW := probeHCTreeDriverConn(context.Background(), rawConn)
+		_ = rawConn.Close()
+		c.multiwriterCached.Store(isMW)
+		c.multiwriterChecked.Store(true)
+		return isMW
+	}
+	if db := c.DB(); db != nil {
+		isMW := probeHCTreeSQLDB(context.Background(), db)
+		c.multiwriterCached.Store(isMW)
+		c.multiwriterChecked.Store(true)
+		return isMW
+	}
+	return false
+}
+
+func (c *Connector) detectMultiwriterOnConn(ctx context.Context, conn driver.Conn) {
+	if c == nil || c.multiwriterChecked.Load() {
+		return
+	}
+	c.multiwriterMu.Lock()
+	defer c.multiwriterMu.Unlock()
+	if c.multiwriterChecked.Load() {
+		return
+	}
+	if dsnHasMultiwriter(c.dsn) || dsnHasMultiwriter(c.connectorKey) {
+		c.multiwriterCached.Store(true)
+		c.multiwriterChecked.Store(true)
+		return
+	}
+	if conn == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	isMW := probeHCTreeDriverConn(ctx, conn)
+	c.multiwriterCached.Store(isMW)
+	c.multiwriterChecked.Store(true)
+}
+
+func dsnHasMultiwriter(dsn string) bool {
+	_, rawQuery, ok := strings.Cut(dsn, "?")
+	if !ok || rawQuery == "" {
+		return false
+	}
+	for part := range strings.SplitSeq(rawQuery, "&") {
+		if part == "" {
+			continue
+		}
+		k, v, hasVal := strings.Cut(part, "=")
+		if !hasVal {
+			continue
+		}
+		if uk, err := url.QueryUnescape(k); err == nil {
+			k = uk
+		}
+		if uv, err := url.QueryUnescape(v); err == nil {
+			v = uv
+		}
+		lk := strings.ToLower(strings.TrimSpace(k))
+		lv := strings.ToLower(strings.TrimSpace(v))
+		switch lk {
+		case "vfs":
+			if lv == "multiwriter" {
+				return true
+			}
+		case "hctree":
+			if lv == "1" || lv == "true" || lv == "t" || lv == "on" || lv == "yes" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func probeHCTreeDriverConn(ctx context.Context, conn driver.Conn) bool {
+	if val, hasRow, err := queryDriverSingleValue(ctx, conn, "PRAGMA main.hct_ndbfile"); err == nil && hasRow && isNonEmptyHCTNdbfile(val) {
+		return true
+	}
+	if val, hasRow, err := queryDriverSingleValue(ctx, conn, "PRAGMA main.hct_try_before_unevict"); err == nil && hasRow && isPresentPragmaValue(val) {
+		return true
+	}
+	return false
+}
+
+func probeHCTreeSQLDB(ctx context.Context, db *sql.DB) bool {
+	localCtx := ContextLocalDB(ctx, true)
+	if val, hasRow, err := querySQLDBSingleValue(localCtx, db, "PRAGMA main.hct_ndbfile"); err == nil && hasRow && isNonEmptyHCTNdbfile(val) {
+		return true
+	}
+	if val, hasRow, err := querySQLDBSingleValue(localCtx, db, "PRAGMA main.hct_try_before_unevict"); err == nil && hasRow && isPresentPragmaValue(val) {
+		return true
+	}
+	return false
+}
+
+func isNonEmptyHCTNdbfile(val any) bool {
+	switch v := val.(type) {
+	case nil:
+		return false
+	case int64:
+		return v > 0
+	case int:
+		return v > 0
+	case string:
+		s := strings.TrimSpace(v)
+		return s != "" && s != "0"
+	case []byte:
+		s := strings.TrimSpace(string(v))
+		return s != "" && s != "0"
+	default:
+		s := strings.TrimSpace(fmt.Sprint(v))
+		return s != "" && s != "0"
+	}
+}
+
+func isPresentPragmaValue(val any) bool {
+	switch v := val.(type) {
+	case nil:
+		return false
+	case string:
+		return strings.TrimSpace(v) != ""
+	case []byte:
+		return strings.TrimSpace(string(v)) != ""
+	default:
+		return true
+	}
+}
+
+func queryDriverSingleValue(ctx context.Context, conn driver.Conn, query string) (driver.Value, bool, error) {
+	var (
+		rows driver.Rows
+		stmt driver.Stmt
+		err  error
+	)
+	if q, ok := conn.(driver.QueryerContext); ok {
+		rows, err = q.QueryContext(ctx, query, nil)
+		if errors.Is(err, driver.ErrSkip) {
+			rows = nil
+			err = nil
+		} else if err != nil {
+			return nil, false, err
+		}
+	}
+	if rows == nil {
+		if p, ok := conn.(driver.ConnPrepareContext); ok {
+			stmt, err = p.PrepareContext(ctx, query)
+		} else {
+			stmt, err = conn.Prepare(query)
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		defer stmt.Close()
+		if sq, ok := stmt.(driver.StmtQueryContext); ok {
+			rows, err = sq.QueryContext(ctx, nil)
+		} else {
+			rows, err = stmt.Query(nil)
+		}
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	defer rows.Close()
+	cols := rows.Columns()
+	if len(cols) == 0 {
+		return nil, false, nil
+	}
+	dest := make([]driver.Value, len(cols))
+	if err := rows.Next(dest); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if b, ok := dest[0].([]byte); ok {
+		return string(b), true, nil
+	}
+	return dest[0], true, nil
+}
+
+func querySQLDBSingleValue(ctx context.Context, db *sql.DB, query string) (any, bool, error) {
+	rows, err := db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil || len(cols) == 0 {
+		return nil, false, err
+	}
+	vals := make([]any, len(cols))
+	ptrs := make([]any, len(cols))
+	for i := range vals {
+		ptrs[i] = &vals[i]
+	}
+	if !rows.Next() {
+		return nil, false, rows.Err()
+	}
+	if err := rows.Scan(ptrs...); err != nil {
+		return nil, false, err
+	}
+	return vals[0], true, nil
 }
 
 func (c *Connector) Mutex() *sync.Mutex {

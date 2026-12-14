@@ -880,15 +880,15 @@ func (c grpcCredentials) RequireTransportSecurity() bool {
 }
 
 type OutboxPublisher struct {
-	publisher Publisher
-	subject   string
-	localDB   *sql.DB
-	dbMu      sync.RWMutex
-	close     chan struct{}
-	notifyCh  chan struct{}
-	wg        sync.WaitGroup
-	once      sync.Once
-	closeOnce sync.Once
+	publisher    Publisher
+	subject      string
+	localDB      *sql.DB
+	dbMu         sync.RWMutex
+	close        chan struct{}
+	notifyCh     chan struct{}
+	wg           sync.WaitGroup
+	tableEnsured atomic.Bool
+	closeOnce    sync.Once
 }
 
 // OutboxTable stores local changeset for async publishing.
@@ -954,6 +954,7 @@ func (p *OutboxPublisher) BindLocalDB(db *sql.DB) error {
 		createOutboxTableSQL); err != nil {
 		return fmt.Errorf("create outbox table: %w", err)
 	}
+	p.tableEnsured.Store(true)
 	p.dbMu.Lock()
 	p.localDB = db
 	p.dbMu.Unlock()
@@ -1132,7 +1133,14 @@ func (p *OutboxPublisher) relayBatch() bool {
 		for i, id := range publishedIDs {
 			args[i] = id
 		}
-		_, err = db.Exec("DELETE FROM "+OutboxTable+" WHERE rowid IN ("+placeholders+")", args...)
+		deleteSQL := "DELETE FROM " + OutboxTable + " WHERE rowid IN (" + placeholders + ")"
+		for attempt := range 32 {
+			_, err = db.Exec(deleteSQL, args...)
+			if err == nil || !isSQLiteBusyError(err) || p.isClosed() {
+				break
+			}
+			_ = sleepBusyBackoff(context.Background(), attempt)
+		}
 	}
 	if err != nil {
 		slog.Error("async publisher relay remove from outbox", "error", err)
@@ -1158,11 +1166,14 @@ func (tx *preparedOutboxCommit) RecordCommitDecision(ctx context.Context, write 
 		return err
 	}
 
-	tx.publisher.once.Do(func() {
+	if !tx.publisher.tableEnsured.Load() {
 		if err := write(ctx, createOutboxTableSQL); err != nil {
+			if isSQLiteBusyError(err) {
+				return err
+			}
 			slog.Error("outbox publisher create table", "error", err)
 		}
-	})
+	}
 	return write(
 		ctx,
 		`INSERT INTO `+OutboxTable+`(rowid, subject, changeset, timestamp) VALUES(?, ?, ?, ?)`,
@@ -1171,6 +1182,7 @@ func (tx *preparedOutboxCommit) RecordCommitDecision(ctx context.Context, write 
 }
 
 func (tx *preparedOutboxCommit) Commit(ctx context.Context) error {
+	tx.publisher.tableEnsured.Store(true)
 	tx.publisher.signalRelay()
 	return nil
 }

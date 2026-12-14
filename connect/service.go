@@ -85,6 +85,7 @@ func historyToData(items []HistoryItem) *sqlv1.Data {
 type HADB interface {
 	PubSeq() uint64
 	DB() *sql.DB
+	IsMultiwriter() bool
 	LatestSnapshot(context.Context) (uint64, io.ReadCloser, error)
 	Backup(context.Context, io.Writer) error
 	HistoryBySeq(context.Context, uint64) ([]HistoryItem, error)
@@ -131,15 +132,23 @@ func (s *Service) Query(ctx context.Context, stream sqlv1connect.DatabaseService
 		db        *sql.DB
 		conn      *sql.Conn
 		tx        *sql.Tx
+		replay    txReplayBuffer
 	)
-	defer func() {
-		if tx != nil {
-			tx.Rollback()
-		}
+	releaseConn := func() {
 		if conn != nil {
-			conn.Close()
+			_ = conn.Close()
+			conn = nil
 		}
-	}()
+	}
+	abortTx := func() {
+		if tx != nil {
+			_ = tx.Rollback()
+			tx = nil
+		}
+		releaseConn()
+		replay.reset(false)
+	}
+	defer abortTx()
 QUERY_LOOP:
 	for {
 		req, err := stream.Receive()
@@ -177,6 +186,9 @@ QUERY_LOOP:
 				}
 				continue
 			}
+			if hadb != nil && id != currentID {
+				abortTx()
+			}
 			hadb = resolved
 			currentID = id
 		}
@@ -192,34 +204,16 @@ QUERY_LOOP:
 			continue
 		}
 		if newdb != db {
-			newConn, err := newdb.Conn(ctx)
-			if err != nil {
-				err := stream.Send(&sqlv1.QueryResponse{
-					Error: fmt.Sprintf("failed to get connection from database pool for %q: %v", req.GetReplicationId(), err),
-				})
-				if err != nil {
-					return err
-				}
-				continue
-			}
-			if tx != nil {
-				tx.Rollback()
-				tx = nil
-			}
-			if conn != nil {
-				conn.Close()
-				conn = nil
-			}
-			conn = newConn
+			abortTx()
 			db = newdb
 		}
 
 		sqlQuery := req.GetSql()
 		slog.Debug("gRPC service", "query", sqlQuery)
 
-		upperSQL := strings.ToUpper(sqlQuery)
+		upperSQL := strings.ToUpper(strings.TrimSpace(sqlQuery))
 		switch {
-		case strings.HasPrefix(upperSQL, "BEGIN"):
+		case hasSQLKeywordPrefix(upperSQL, "BEGIN"):
 			if tx != nil {
 				//NOOP
 				err = stream.Send(&sqlv1.QueryResponse{})
@@ -228,8 +222,10 @@ QUERY_LOOP:
 				}
 				continue
 			}
-			tx, err = conn.BeginTx(ctx, nil)
+			tx, conn, err = beginTxWithRetry(ctx, db, conn, hadb.IsMultiwriter())
 			if err != nil {
+				releaseConn()
+				replay.reset(false)
 				err := stream.Send(&sqlv1.QueryResponse{
 					Error: err.Error(),
 				})
@@ -238,12 +234,13 @@ QUERY_LOOP:
 				}
 				continue
 			}
+			replay.reset(hadb.IsMultiwriter())
 			err = stream.Send(&sqlv1.QueryResponse{})
 			if err != nil {
 				return err
 			}
 			continue
-		case strings.HasPrefix(upperSQL, "COMMIT"), strings.HasPrefix(upperSQL, "END"):
+		case hasSQLKeywordPrefix(upperSQL, "COMMIT"), hasSQLKeywordPrefix(upperSQL, "END"):
 			if tx == nil {
 				//NOOP
 				err = stream.Send(&sqlv1.QueryResponse{})
@@ -252,22 +249,34 @@ QUERY_LOOP:
 				}
 				continue
 			}
-			if err := tx.Commit(); err != nil {
+			commitErr := tx.Commit()
+			if commitErr != nil {
+				_ = tx.Rollback()
+				tx = nil
+				if hadb.IsMultiwriter() && replay.eligible && isRetryableBusy(ctx, commitErr) {
+					commitErr = replayAndCommitTx(ctx, db, &conn, replay.entries, commitErr)
+				}
+			}
+			tx = nil
+			releaseConn()
+			replay.reset(false)
+			if commitErr != nil {
 				err := stream.Send(&sqlv1.QueryResponse{
-					Error: err.Error(),
+					Error: commitErr.Error(),
 				})
 				if err != nil {
 					return err
 				}
 				continue
 			}
-			tx = nil
-			err = stream.Send(&sqlv1.QueryResponse{})
+			err = stream.Send(&sqlv1.QueryResponse{
+				Txseq: hadb.PubSeq(),
+			})
 			if err != nil {
 				return err
 			}
 			continue
-		case strings.HasPrefix(upperSQL, "ROLLBACK"):
+		case hasSQLKeywordPrefix(upperSQL, "ROLLBACK") && !isRollbackToSavepoint(upperSQL):
 			if tx == nil {
 				//NOOP
 				err = stream.Send(&sqlv1.QueryResponse{})
@@ -276,22 +285,28 @@ QUERY_LOOP:
 				}
 				continue
 			}
-			if err := tx.Rollback(); err != nil {
+			rbErr := tx.Rollback()
+			tx = nil
+			releaseConn()
+			replay.reset(false)
+			if rbErr != nil {
 				err := stream.Send(&sqlv1.QueryResponse{
-					Error: err.Error(),
+					Error: rbErr.Error(),
 				})
 				if err != nil {
 					return err
 				}
 				continue
 			}
-			tx = nil
 			err = stream.Send(&sqlv1.QueryResponse{})
 			if err != nil {
 				return err
 			}
 			continue
-		case strings.HasPrefix(upperSQL, "HISTORY"):
+		case hasSQLKeywordPrefix(upperSQL, "HISTORY"):
+			if tx != nil {
+				replay.disqualify()
+			}
 			sqlQuery = strings.TrimSpace(sqlQuery)
 			sqlQuery = strings.ReplaceAll(sqlQuery, "\t", " ")
 			sqlQuery = strings.ReplaceAll(sqlQuery, "\n", " ")
@@ -359,6 +374,7 @@ QUERY_LOOP:
 			continue
 		case strings.HasPrefix(upperSQL, "UNDO"):
 			if tx != nil {
+				replay.disqualify()
 				err = stream.Send(&sqlv1.QueryResponse{
 					Error: "cannot execute UNDO command within a transaction",
 				})
@@ -504,13 +520,6 @@ QUERY_LOOP:
 			}
 			continue
 		default:
-			var ex execQuerier
-			if tx != nil {
-				ex = tx
-			} else {
-				ex = conn
-			}
-
 			params := req.GetParams()
 			args := make([]any, len(params))
 			if len(params) > 0 {
@@ -535,20 +544,18 @@ QUERY_LOOP:
 				}
 			}
 
+			runAsQuery := false
 			switch req.Type {
 			case sqlv1.QueryType_QUERY_TYPE_EXEC_QUERY:
-				err := s.execQuery(ctx, stream, hadb, ex, sqlQuery, args, int(req.GetChunkSize()))
-				if err != nil {
-					return err
-				}
+				runAsQuery = true
 			case sqlv1.QueryType_QUERY_TYPE_EXEC_UPDATE:
-				err := s.execUpdate(ctx, stream, hadb, ex, sqlQuery, args)
-				if err != nil {
-					return err
-				}
+				runAsQuery = false
 			default:
 				expectResultSet, err := s.SQLExpectResultSet(ctx, sqlQuery)
 				if err != nil {
+					if tx != nil {
+						replay.disqualify()
+					}
 					err := stream.Send(&sqlv1.QueryResponse{
 						Error: err.Error(),
 					})
@@ -557,20 +564,216 @@ QUERY_LOOP:
 					}
 					continue
 				}
-				if expectResultSet {
-					err = s.execQuery(ctx, stream, hadb, ex, sqlQuery, args, int(req.GetChunkSize()))
-					if err != nil {
+				runAsQuery = expectResultSet
+			}
+
+			if tx != nil {
+				if runAsQuery {
+					replay.disqualify()
+					if err := s.execQuery(ctx, stream, hadb, tx, sqlQuery, args, int(req.GetChunkSize()), false); err != nil {
 						return err
 					}
 				} else {
-					err = s.execUpdate(ctx, stream, hadb, ex, sqlQuery, args)
-					if err != nil {
+					if err := s.execUpdateInTx(ctx, stream, hadb, db, &conn, &tx, &replay, sqlQuery, args); err != nil {
 						return err
 					}
+				}
+				continue
+			}
+
+			if runAsQuery {
+				if err := s.execQuery(ctx, stream, hadb, db, sqlQuery, args, int(req.GetChunkSize()), true); err != nil {
+					return err
+				}
+			} else {
+				if err := s.execUpdate(ctx, stream, hadb, db, sqlQuery, args); err != nil {
+					return err
 				}
 			}
 		}
 	}
+}
+
+func beginTxWithRetry(ctx context.Context, db *sql.DB, conn *sql.Conn, multiwriter bool) (*sql.Tx, *sql.Conn, error) {
+	maxAttempts := 1
+	if multiwriter {
+		maxAttempts = DefaultMaxRetries
+	}
+	var lastErr error
+	for attempt := range maxAttempts {
+		if conn == nil {
+			newConn, err := db.Conn(ctx)
+			if err != nil {
+				lastErr = err
+				if attempt+1 < maxAttempts && isRetryableBusy(ctx, err) {
+					if backoffErr := sleepBusyBackoff(ctx, attempt); backoffErr != nil {
+						return nil, nil, backoffErr
+					}
+					continue
+				}
+				return nil, nil, err
+			}
+			conn = newConn
+		}
+		tx, err := conn.BeginTx(ctx, nil)
+		if err == nil {
+			return tx, conn, nil
+		}
+		lastErr = err
+		if attempt+1 < maxAttempts && isRetryableBusy(ctx, err) {
+			if backoffErr := sleepBusyBackoff(ctx, attempt); backoffErr != nil {
+				return nil, conn, backoffErr
+			}
+			continue
+		}
+		return nil, conn, err
+	}
+	return nil, conn, lastErr
+}
+
+func replayEntriesOnNewTx(ctx context.Context, db *sql.DB, connPtr **sql.Conn, entries []txReplayEntry, conflictErr error) (*sql.Tx, bool, error) {
+	if *connPtr == nil {
+		newConn, err := db.Conn(ctx)
+		if err != nil {
+			return nil, isRetryableBusy(ctx, err), err
+		}
+		*connPtr = newConn
+	}
+	newTx, err := (*connPtr).BeginTx(ctx, nil)
+	if err != nil {
+		return nil, isRetryableBusy(ctx, err), err
+	}
+	for _, entry := range entries {
+		res, execErr := newTx.ExecContext(ctx, entry.sql, entry.args...)
+		if execErr != nil {
+			_ = newTx.Rollback()
+			return nil, isRetryableBusy(ctx, execErr), execErr
+		}
+		gotRows, _ := res.RowsAffected()
+		gotLastID, _ := res.LastInsertId()
+		if gotRows != entry.rowsAffected || (entry.checkLastInsertID && gotLastID != entry.lastInsertID) {
+			_ = newTx.Rollback()
+			return nil, false, fmt.Errorf("transaction replay diverged: %w", conflictErr)
+		}
+	}
+	return newTx, false, nil
+}
+
+func replayAndCommitTx(ctx context.Context, db *sql.DB, connPtr **sql.Conn, entries []txReplayEntry, initialErr error) error {
+	lastErr := initialErr
+	for attempt := range DefaultMaxRetries {
+		if backoffErr := sleepBusyBackoff(ctx, attempt); backoffErr != nil {
+			return backoffErr
+		}
+		newTx, retryable, err := replayEntriesOnNewTx(ctx, db, connPtr, entries, lastErr)
+		if err != nil {
+			lastErr = err
+			if retryable && attempt+1 < DefaultMaxRetries {
+				continue
+			}
+			return err
+		}
+		commitErr := newTx.Commit()
+		if commitErr == nil {
+			return nil
+		}
+		_ = newTx.Rollback()
+		lastErr = commitErr
+		if attempt+1 < DefaultMaxRetries && isRetryableBusy(ctx, commitErr) {
+			continue
+		}
+		return commitErr
+	}
+	return lastErr
+}
+
+func (s *Service) execUpdateInTx(
+	ctx context.Context,
+	stream sqlv1connect.DatabaseServiceQueryServerStream,
+	hadb HADB,
+	db *sql.DB,
+	connPtr **sql.Conn,
+	txPtr **sql.Tx,
+	replay *txReplayBuffer,
+	sqlQuery string,
+	args []any,
+) error {
+	cls := classifySQL(sqlQuery)
+	if !cls.isWriteOnlyReplayCandidate() {
+		replay.disqualify()
+		return s.execUpdateOnce(ctx, stream, hadb, *txPtr, sqlQuery, args)
+	}
+
+	res, err := (*txPtr).ExecContext(ctx, sqlQuery, args...)
+	if err != nil {
+		if hadb.IsMultiwriter() && replay.eligible && isRetryableBusy(ctx, err) {
+			_ = (*txPtr).Rollback()
+			*txPtr = nil
+			lastErr := err
+			recovered := false
+			for attempt := range DefaultMaxRetries {
+				if backoffErr := sleepBusyBackoff(ctx, attempt); backoffErr != nil {
+					lastErr = backoffErr
+					break
+				}
+				candTx, retryable, repErr := replayEntriesOnNewTx(ctx, db, connPtr, replay.entries, lastErr)
+				if repErr != nil {
+					lastErr = repErr
+					if retryable && attempt+1 < DefaultMaxRetries {
+						continue
+					}
+					break
+				}
+				candRes, candErr := candTx.ExecContext(ctx, sqlQuery, args...)
+				if candErr == nil {
+					*txPtr = candTx
+					res = candRes
+					err = nil
+					recovered = true
+					break
+				}
+				if attempt+1 < DefaultMaxRetries && isRetryableBusy(ctx, candErr) {
+					_ = candTx.Rollback()
+					lastErr = candErr
+					continue
+				}
+				// Keep candTx open with prior statements applied, matching statement-level failure semantics.
+				*txPtr = candTx
+				lastErr = candErr
+				break
+			}
+			if !recovered {
+				replay.disqualify()
+				if *txPtr == nil && *connPtr != nil {
+					_ = (*connPtr).Close()
+					*connPtr = nil
+				}
+				return stream.Send(&sqlv1.QueryResponse{
+					Error: lastErr.Error(),
+				})
+			}
+		} else {
+			replay.disqualify()
+			return stream.Send(&sqlv1.QueryResponse{
+				Error: err.Error(),
+			})
+		}
+	}
+
+	lastInsertID, _ := res.LastInsertId()
+	rowsAffected, _ := res.RowsAffected()
+	if replay.eligible {
+		if cls.isInsert && lastInsertID != 0 && !insertHasExplicitPK(cls.insertStmt, args, lastInsertID) {
+			replay.disqualify()
+		} else {
+			replay.record(sqlQuery, args, rowsAffected, lastInsertID, cls.isInsert)
+		}
+	}
+	return stream.Send(&sqlv1.QueryResponse{
+		LastInsertId: lastInsertID,
+		RowsAffected: rowsAffected,
+		Txseq:        hadb.PubSeq(),
+	})
 }
 
 func (s *Service) execQuery(
@@ -581,16 +784,90 @@ func (s *Service) execQuery(
 	sqlQuery string,
 	args []any,
 	chunkSize int,
+	autocommit bool,
 ) error {
-	if chunkSize <= 0 {
-		resp := query(ctx, ex, sqlQuery, args...)
-		resp.Txseq = hadb.PubSeq()
-		return stream.Send(resp)
+	if !autocommit {
+		if chunkSize <= 0 {
+			resp := query(ctx, ex, sqlQuery, args...)
+			resp.Txseq = hadb.PubSeq()
+			return stream.Send(resp)
+		}
+		return streamQueryChunked(ctx, stream, hadb.PubSeq(), ex, sqlQuery, chunkSize, args...)
 	}
-	return streamQueryChunked(ctx, stream, hadb.PubSeq(), ex, sqlQuery, chunkSize, args...)
+
+	cls := classifySQL(sqlQuery)
+	multiwriter := hadb.IsMultiwriter()
+	maxAttempts := 1
+	if multiwriter {
+		maxAttempts = DefaultMaxRetries
+	}
+
+	// Mutating RETURNING queries in autocommit MUST materialize all rows and complete commit
+	// before sending the first response chunk on the stream.
+	if cls.modifies || chunkSize <= 0 {
+		for attempt := range maxAttempts {
+			colNames, allRows, err := materializeQueryRows(ctx, ex, sqlQuery, args...)
+			if err == nil {
+				return sendMaterializedResultSet(stream, colNames, allRows, chunkSize, hadb.PubSeq())
+			}
+			if attempt+1 < maxAttempts && isRetryableBusy(ctx, err) {
+				if backoffErr := sleepBusyBackoff(ctx, attempt); backoffErr != nil {
+					err = backoffErr
+					return stream.Send(&sqlv1.QueryResponse{
+						Error: err.Error(),
+						Txseq: hadb.PubSeq(),
+					})
+				}
+				continue
+			}
+			return stream.Send(&sqlv1.QueryResponse{
+				Error: err.Error(),
+				Txseq: hadb.PubSeq(),
+			})
+		}
+		return stream.Send(&sqlv1.QueryResponse{
+			Error: context.Canceled.Error(),
+			Txseq: hadb.PubSeq(),
+		})
+	}
+
+	return streamQueryChunkedWithRetry(ctx, stream, hadb, ex, sqlQuery, chunkSize, maxAttempts, args...)
 }
 
 func (s *Service) execUpdate(ctx context.Context, stream sqlv1connect.DatabaseServiceQueryServerStream, hadb HADB, ex execQuerier, sqlQuery string, args []any) error {
+	maxAttempts := 1
+	if hadb.IsMultiwriter() {
+		maxAttempts = DefaultMaxRetries
+	}
+	for attempt := range maxAttempts {
+		res, err := ex.ExecContext(ctx, sqlQuery, args...)
+		if err == nil {
+			lastInsertID, _ := res.LastInsertId()
+			rowsAffected, _ := res.RowsAffected()
+			return stream.Send(&sqlv1.QueryResponse{
+				LastInsertId: lastInsertID,
+				RowsAffected: rowsAffected,
+				Txseq:        hadb.PubSeq(),
+			})
+		}
+		if attempt+1 < maxAttempts && isRetryableBusy(ctx, err) {
+			if backoffErr := sleepBusyBackoff(ctx, attempt); backoffErr != nil {
+				return stream.Send(&sqlv1.QueryResponse{
+					Error: backoffErr.Error(),
+				})
+			}
+			continue
+		}
+		return stream.Send(&sqlv1.QueryResponse{
+			Error: err.Error(),
+		})
+	}
+	return stream.Send(&sqlv1.QueryResponse{
+		Error: context.Canceled.Error(),
+	})
+}
+
+func (s *Service) execUpdateOnce(ctx context.Context, stream sqlv1connect.DatabaseServiceQueryServerStream, hadb HADB, ex execQuerier, sqlQuery string, args []any) error {
 	res, err := ex.ExecContext(ctx, sqlQuery, args...)
 	if err != nil {
 		return stream.Send(&sqlv1.QueryResponse{
@@ -1017,7 +1294,127 @@ func encodeRow(columns []any) (*sqlv1.Row, error) {
 	return &sqlv1.Row{Values: typedVals}, nil
 }
 
-func streamQueryChunked(
+func materializeQueryRows(ctx context.Context, ex execQuerier, sqlQuery string, args ...any) ([]string, []*sqlv1.Row, error) {
+	rows, err := ex.QueryContext(ctx, sqlQuery, args...)
+	if err != nil {
+		return nil, nil, err
+	}
+	colNames, err := rows.Columns()
+	if err != nil {
+		_ = rows.Close()
+		return nil, nil, err
+	}
+	colCount := len(colNames)
+	columns := make([]any, colCount)
+	columnPointers := make([]any, colCount)
+	for i := range columns {
+		columnPointers[i] = &columns[i]
+	}
+
+	var allRows []*sqlv1.Row
+	for rows.Next() {
+		if err := rows.Scan(columnPointers...); err != nil {
+			_ = rows.Close()
+			return nil, nil, err
+		}
+		pbRow, err := encodeRow(columns)
+		if err != nil {
+			_ = rows.Close()
+			return nil, nil, err
+		}
+		allRows = append(allRows, pbRow)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, nil, err
+	}
+	return colNames, allRows, nil
+}
+
+func sendMaterializedResultSet(
+	stream sqlv1connect.DatabaseServiceQueryServerStream,
+	colNames []string,
+	allRows []*sqlv1.Row,
+	chunkSize int,
+	txseq uint64,
+) error {
+	if chunkSize <= 0 {
+		return stream.Send(&sqlv1.QueryResponse{
+			ResultSet: &sqlv1.Data{
+				Columns: colNames,
+				Rows:    allRows,
+			},
+			Txseq: txseq,
+		})
+	}
+	if len(allRows) == 0 {
+		return stream.Send(&sqlv1.QueryResponse{
+			ResultSet: &sqlv1.Data{Columns: colNames},
+			Txseq:     txseq,
+			HasMore:   false,
+		})
+	}
+	for start := 0; start < len(allRows); start += chunkSize {
+		end := min(start+chunkSize, len(allRows))
+		data := &sqlv1.Data{
+			Rows: allRows[start:end],
+		}
+		if start == 0 {
+			data.Columns = colNames
+		}
+		if err := stream.Send(&sqlv1.QueryResponse{
+			ResultSet: data,
+			Txseq:     txseq,
+			HasMore:   end < len(allRows),
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func streamQueryChunkedWithRetry(
+	ctx context.Context,
+	stream sqlv1connect.DatabaseServiceQueryServerStream,
+	hadb HADB,
+	ex execQuerier,
+	sqlQuery string,
+	chunkSize int,
+	maxAttempts int,
+	args ...any,
+) error {
+	for attempt := range maxAttempts {
+		sentAny, queryErr, streamErr := tryStreamQueryChunked(ctx, stream, hadb.PubSeq(), ex, sqlQuery, chunkSize, args...)
+		if streamErr != nil {
+			return streamErr
+		}
+		if queryErr == nil {
+			return nil
+		}
+		if !sentAny && attempt+1 < maxAttempts && isRetryableBusy(ctx, queryErr) {
+			if backoffErr := sleepBusyBackoff(ctx, attempt); backoffErr != nil {
+				return stream.Send(&sqlv1.QueryResponse{
+					Error: backoffErr.Error(),
+					Txseq: hadb.PubSeq(),
+				})
+			}
+			continue
+		}
+		return stream.Send(&sqlv1.QueryResponse{
+			Error: queryErr.Error(),
+			Txseq: hadb.PubSeq(),
+		})
+	}
+	return stream.Send(&sqlv1.QueryResponse{
+		Error: context.Canceled.Error(),
+		Txseq: hadb.PubSeq(),
+	})
+}
+
+func tryStreamQueryChunked(
 	ctx context.Context,
 	stream sqlv1connect.DatabaseServiceQueryServerStream,
 	txseq uint64,
@@ -1025,22 +1422,16 @@ func streamQueryChunked(
 	sqlQuery string,
 	chunkSize int,
 	args ...any,
-) error {
+) (sentAny bool, queryErr error, streamErr error) {
 	rows, err := ex.QueryContext(ctx, sqlQuery, args...)
 	if err != nil {
-		return stream.Send(&sqlv1.QueryResponse{
-			Error: err.Error(),
-			Txseq: txseq,
-		})
+		return false, err, nil
 	}
 	defer rows.Close()
 
 	colNames, err := rows.Columns()
 	if err != nil {
-		return stream.Send(&sqlv1.QueryResponse{
-			Error: err.Error(),
-			Txseq: txseq,
-		})
+		return false, err, nil
 	}
 
 	colCount := len(colNames)
@@ -1056,14 +1447,20 @@ func streamQueryChunked(
 
 	for hasCurrent {
 		if err := rows.Scan(columnPointers...); err != nil {
-			return stream.Send(&sqlv1.QueryResponse{
+			if firstChunk {
+				return false, err, nil
+			}
+			return true, nil, stream.Send(&sqlv1.QueryResponse{
 				Error: err.Error(),
 				Txseq: txseq,
 			})
 		}
 		pbRow, err := encodeRow(columns)
 		if err != nil {
-			return stream.Send(&sqlv1.QueryResponse{
+			if firstChunk {
+				return false, err, nil
+			}
+			return true, nil, stream.Send(&sqlv1.QueryResponse{
 				Error: err.Error(),
 				Txseq: txseq,
 			})
@@ -1074,7 +1471,19 @@ func streamQueryChunked(
 		if len(batch) >= chunkSize || !hasCurrent {
 			if !hasCurrent {
 				if err := rows.Err(); err != nil {
-					return stream.Send(&sqlv1.QueryResponse{
+					if firstChunk {
+						return false, err, nil
+					}
+					return true, nil, stream.Send(&sqlv1.QueryResponse{
+						Error: err.Error(),
+						Txseq: txseq,
+					})
+				}
+				if err := rows.Close(); err != nil {
+					if firstChunk {
+						return false, err, nil
+					}
+					return true, nil, stream.Send(&sqlv1.QueryResponse{
 						Error: err.Error(),
 						Txseq: txseq,
 					})
@@ -1090,7 +1499,7 @@ func streamQueryChunked(
 				Txseq:     txseq,
 				HasMore:   hasCurrent,
 			}); err != nil {
-				return err
+				return true, nil, err
 			}
 			if hasCurrent {
 				batch = make([]*sqlv1.Row, 0, min(chunkSize, 512))
@@ -1100,15 +1509,40 @@ func streamQueryChunked(
 
 	if firstChunk {
 		if err := rows.Err(); err != nil {
-			return stream.Send(&sqlv1.QueryResponse{
-				Error: err.Error(),
-				Txseq: txseq,
-			})
+			return false, err, nil
 		}
-		return stream.Send(&sqlv1.QueryResponse{
+		if err := rows.Close(); err != nil {
+			return false, err, nil
+		}
+		if err := stream.Send(&sqlv1.QueryResponse{
 			ResultSet: &sqlv1.Data{Columns: colNames},
 			Txseq:     txseq,
 			HasMore:   false,
+		}); err != nil {
+			return true, nil, err
+		}
+		return true, nil, nil
+	}
+	return true, nil, nil
+}
+
+func streamQueryChunked(
+	ctx context.Context,
+	stream sqlv1connect.DatabaseServiceQueryServerStream,
+	txseq uint64,
+	ex execQuerier,
+	sqlQuery string,
+	chunkSize int,
+	args ...any,
+) error {
+	sentAny, queryErr, streamErr := tryStreamQueryChunked(ctx, stream, txseq, ex, sqlQuery, chunkSize, args...)
+	if streamErr != nil {
+		return streamErr
+	}
+	if queryErr != nil && !sentAny {
+		return stream.Send(&sqlv1.QueryResponse{
+			Error: queryErr.Error(),
+			Txseq: txseq,
 		})
 	}
 	return nil

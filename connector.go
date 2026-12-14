@@ -1199,6 +1199,10 @@ func (c *Connector) Mutex() *sync.Mutex {
 	return c.mu
 }
 
+func (c *Connector) NoHooksConnector() driver.Connector {
+	return c.noHooksConnector
+}
+
 func (c *Connector) DisableHooks(conn *sql.Conn) error {
 	return c.connHooksProvider.DisableHooks(conn)
 }

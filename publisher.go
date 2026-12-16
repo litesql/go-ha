@@ -198,13 +198,13 @@ func (p *NATSPublisher) SeqNotifyCh() <-chan struct{} {
 	return p.seqNotify.notifyCh()
 }
 
-func NewAsyncNATSPublisher(nc *nats.Conn, subject string, timeout time.Duration, streamConfig *jetstream.StreamConfig) (*OutboxPublisher, error) {
+func NewAsyncNATSPublisher(nc *nats.Conn, subject string, timeout time.Duration, streamConfig *jetstream.StreamConfig, outboxBatchSize int) (*OutboxPublisher, error) {
 	pub, err := NewNATSPublisher(nc, subject, timeout, streamConfig)
 	if err != nil {
 		return nil, err
 	}
 
-	return NewOutboxPublisher(pub, subject), nil
+	return NewOutboxPublisher(pub, subject, outboxBatchSize), nil
 }
 
 type DBPublisher struct {
@@ -883,6 +883,7 @@ type OutboxPublisher struct {
 	publisher    Publisher
 	subject      string
 	localDB      *sql.DB
+	batchSize    int
 	dbMu         sync.RWMutex
 	close        chan struct{}
 	notifyCh     chan struct{}
@@ -894,7 +895,7 @@ type OutboxPublisher struct {
 // OutboxTable stores local changeset for async publishing.
 const OutboxTable = "ha_outbox"
 
-const outboxRelayBatchSize = 100
+const outboxDefaultRelayBatchSize = 100
 
 var lastOutboxSeqNano atomic.Int64
 
@@ -925,10 +926,14 @@ type preparedOutboxCommit struct {
 	publisher *OutboxPublisher
 }
 
-func NewOutboxPublisher(publisher Publisher, subject string) *OutboxPublisher {
+func NewOutboxPublisher(publisher Publisher, subject string, batchSize int) *OutboxPublisher {
+	if batchSize <= 0 {
+		batchSize = outboxDefaultRelayBatchSize
+	}
 	pub := &OutboxPublisher{
 		publisher: publisher,
 		subject:   subject,
+		batchSize: batchSize,
 		close:     make(chan struct{}),
 		notifyCh:  make(chan struct{}, 1),
 	}
@@ -1063,7 +1068,7 @@ func (p *OutboxPublisher) relay() {
 	_ = p.relayBatch()
 }
 
-// relayBatch drains up to outboxRelayBatchSize records and returns true when a full batch
+// relayBatch drains up to outboxBatchSize records and returns true when a full batch
 // was published without error (indicating more records may be immediately available).
 func (p *OutboxPublisher) relayBatch() bool {
 	db := p.getLocalDB()
@@ -1074,7 +1079,7 @@ func (p *OutboxPublisher) relayBatch() bool {
 		return false
 	}
 	rows, err := db.Query(
-		fmt.Sprintf("SELECT rowid, changeset FROM `%s` WHERE subject = ? ORDER BY timestamp ASC, rowid ASC LIMIT %d", OutboxTable, outboxRelayBatchSize),
+		fmt.Sprintf("SELECT rowid, changeset FROM `%s` WHERE subject = ? ORDER BY timestamp ASC, rowid ASC LIMIT %d", OutboxTable, p.batchSize),
 		p.subject,
 	)
 	if err != nil {
@@ -1088,7 +1093,7 @@ func (p *OutboxPublisher) relayBatch() bool {
 		id        int64
 		changeset []byte
 	}
-	records := make([]outboxRecord, 0, outboxRelayBatchSize)
+	records := make([]outboxRecord, 0, p.batchSize)
 	for rows.Next() {
 		var record outboxRecord
 		if err := rows.Scan(&record.id, &record.changeset); err != nil {
@@ -1152,7 +1157,7 @@ func (p *OutboxPublisher) relayBatch() bool {
 		}
 		return false
 	}
-	return len(publishedIDs) == outboxRelayBatchSize && err == nil
+	return len(publishedIDs) == p.batchSize && err == nil
 }
 
 func (tx *preparedOutboxCommit) RecordCommitDecision(ctx context.Context, write TwoPhaseCommitDecisionWriter) error {

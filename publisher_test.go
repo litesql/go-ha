@@ -65,7 +65,7 @@ func (relayTestConn) Begin() (driver.Tx, error) {
 
 func (c relayTestConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	if !strings.HasPrefix(query, "SELECT rowid, changeset FROM `"+OutboxTable+"`") ||
-		!strings.HasSuffix(query, fmt.Sprintf("LIMIT %d", outboxRelayBatchSize)) {
+		!strings.HasSuffix(query, fmt.Sprintf("LIMIT %d", outboxDefaultRelayBatchSize)) {
 		return nil, fmt.Errorf("unexpected relay query %q", query)
 	}
 	if len(args) != 1 {
@@ -92,8 +92,8 @@ func (c relayTestConn) QueryContext(_ context.Context, query string, args []driv
 		}
 		return records[i].timestamp < records[j].timestamp
 	})
-	if len(records) > outboxRelayBatchSize {
-		records = records[:outboxRelayBatchSize]
+	if len(records) > outboxDefaultRelayBatchSize {
+		records = records[:outboxDefaultRelayBatchSize]
 	}
 
 	rows := make([][]driver.Value, len(records))
@@ -188,7 +188,7 @@ func TestOutboxRelayPublishesBatchInOrder(t *testing.T) {
 	defer db.Close()
 
 	publisher := &relayTestPublisher{}
-	outbox := &OutboxPublisher{publisher: publisher, subject: "replication", localDB: db}
+	outbox := &OutboxPublisher{publisher: publisher, subject: "replication", localDB: db, batchSize: outboxDefaultRelayBatchSize}
 	outbox.relay()
 
 	if want := []string{"first", "second", "third"}; !reflect.DeepEqual(publisher.nodes, want) {
@@ -206,7 +206,7 @@ func TestOutboxRelayPublishesBatchInOrder(t *testing.T) {
 
 func TestOutboxRelayLimitsBatchSize(t *testing.T) {
 	state := &relayTestDB{}
-	for i := 1; i <= outboxRelayBatchSize+1; i++ {
+	for i := 1; i <= outboxDefaultRelayBatchSize+1; i++ {
 		state.records = append(state.records, relayTestRecord{
 			id:        int64(i),
 			subject:   "replication",
@@ -218,22 +218,22 @@ func TestOutboxRelayLimitsBatchSize(t *testing.T) {
 	defer db.Close()
 
 	publisher := &relayTestPublisher{}
-	outbox := &OutboxPublisher{publisher: publisher, subject: "replication", localDB: db}
+	outbox := &OutboxPublisher{publisher: publisher, subject: "replication", localDB: db, batchSize: outboxDefaultRelayBatchSize}
 	outbox.relay()
 
-	if got := len(publisher.nodes); got != outboxRelayBatchSize {
-		t.Fatalf("published %d records, want batch size %d", got, outboxRelayBatchSize)
+	if got := len(publisher.nodes); got != outboxDefaultRelayBatchSize {
+		t.Fatalf("published %d records, want batch size %d", got, outboxDefaultRelayBatchSize)
 	}
 	state.mu.Lock()
-	if len(state.records) != 1 || state.records[0].id != int64(outboxRelayBatchSize+1) {
+	if len(state.records) != 1 || state.records[0].id != int64(outboxDefaultRelayBatchSize+1) {
 		state.mu.Unlock()
 		t.Fatalf("remaining records = %+v, want the record after the first batch", state.records)
 	}
 	state.mu.Unlock()
 
 	outbox.relay()
-	if got := len(publisher.nodes); got != outboxRelayBatchSize+1 {
-		t.Fatalf("published %d records after second relay, want %d", got, outboxRelayBatchSize+1)
+	if got := len(publisher.nodes); got != outboxDefaultRelayBatchSize+1 {
+		t.Fatalf("published %d records after second relay, want %d", got, outboxDefaultRelayBatchSize+1)
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
@@ -252,7 +252,7 @@ func TestOutboxRelayDeletesOnlyPublishedPrefix(t *testing.T) {
 	defer db.Close()
 
 	publisher := &relayTestPublisher{}
-	outbox := &OutboxPublisher{publisher: publisher, subject: "replication", localDB: db}
+	outbox := &OutboxPublisher{publisher: publisher, subject: "replication", localDB: db, batchSize: outboxDefaultRelayBatchSize}
 	outbox.relay()
 
 	if want := []string{"first"}; !reflect.DeepEqual(publisher.nodes, want) {

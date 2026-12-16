@@ -225,6 +225,7 @@ go-ha provides several driver implementations:
 | metadataRetention      | Retention duration for internal metadata compaction (`ha_lww_versions` and `COMMITTED` `ha_2pc_transactions`). | `streamMaxAge` |
 | 2pcPeers      | Comma-separated list of peer addresses participating in distributed two-phase commit coordination. | |
 | 2pcTimeout    | Timeout for distributed two-phase commit coordination. | 60s |
+| outboxBatchSize | Maximum number of outbox records processed in a single batch. | 100 |
 
 ## Performance Considerations
 

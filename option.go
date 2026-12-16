@@ -248,6 +248,12 @@ func WithProxiedPositionProvider(provider ProxiedPositionProvider) Option {
 	}
 }
 
+func WithOutboxBatchSize(batchSize int) Option {
+	return func(c *Connector) {
+		c.outboxBatchSize = batchSize
+	}
+}
+
 // WithOpenTelemetry enables instrumentation using the supplied providers.
 // A nil provider uses the corresponding global OpenTelemetry provider.
 func WithOpenTelemetry(meterProvider metric.MeterProvider, tracerProvider trace.TracerProvider) Option {
@@ -504,6 +510,12 @@ func NameToOptions(name string, baseDriver string) (string, []Option, error) {
 			if err != nil {
 				return "", nil, fmt.Errorf("invalid 2pcTimeout: %w", err)
 			}
+		case "outboxBatchSize":
+			batchSize, err := strconv.Atoi(value)
+			if err != nil {
+				return "", nil, fmt.Errorf("invalid outboxBatchSize: %w", err)
+			}
+			opts = append(opts, WithOutboxBatchSize(batchSize))
 		case "otel":
 			enableGlobalOtel, err := strconv.ParseBool(value)
 			if err != nil {

@@ -52,6 +52,7 @@ type Connector struct {
 	deliverPolicy           string
 	publisherTimeout        time.Duration
 	asyncPublisher          bool
+	outboxBatchSize         int
 	snapshotInterval        time.Duration
 	disableDDLSync          bool
 	replicationID           string
@@ -135,6 +136,7 @@ func NewConnector(dsn string, drv driver.Driver, connHooksFactory ConnHooksFacto
 		replicas:          1,
 		leaderProvider:    &StaticLeader{},
 		autoStart:         true,
+		outboxBatchSize:   100,
 		closeCh:           make(chan struct{}),
 		natsOptions: []nats.Option{
 			nats.DisconnectErrHandler(func(nc *nats.Conn, err error) {
@@ -375,7 +377,7 @@ func NewConnector(dsn string, drv driver.Driver, connHooksFactory ConnHooksFacto
 	if c.publisher == nil {
 		c.publisher = NewNoopPublisher()
 	} else if c.asyncPublisher {
-		asyncPublisher := NewOutboxPublisher(c.publisher, subject)
+		asyncPublisher := NewOutboxPublisher(c.publisher, subject, c.outboxBatchSize)
 		c.publisher = asyncPublisher
 		c.closers = append(c.closers, asyncPublisher)
 	}

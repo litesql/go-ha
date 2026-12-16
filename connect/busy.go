@@ -33,10 +33,6 @@ func IsSQLiteBusyError(err error) bool {
 	return strings.Contains(lower, "sqlite_busy") || strings.Contains(lower, "database is locked")
 }
 
-func isSQLiteBusyError(err error) bool {
-	return IsSQLiteBusyError(err)
-}
-
 func isRetryableBusy(ctx context.Context, err error) bool {
 	if ctx != nil && ctx.Err() != nil {
 		return false

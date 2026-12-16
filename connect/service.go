@@ -1215,7 +1215,7 @@ func (s *Service) ChangeSet(ctx context.Context, stream sqlv1connect.DatabaseSer
 				msg = err.Error()
 			}
 			if conn != nil {
-				err = errors.Join(err, conn.Close())
+				conn.Close()
 				conn = nil
 			}
 			unlockIfHeld()

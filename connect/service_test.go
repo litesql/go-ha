@@ -76,7 +76,6 @@ type svcTestDB struct {
 	mu          sync.Mutex
 	db          *sql.DB
 	multiwriter bool
-	execQueries []string
 	undoCalls   int
 }
 

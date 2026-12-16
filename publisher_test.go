@@ -404,7 +404,7 @@ func TestIsMultiwriterDetectionAndCaching(t *testing.T) {
 			dsn:    "file:existing_hct.db",
 			driver: pragmaProbeDriver{ndbfile: "1", probes: &probes},
 		}
-		if !c.IsMultiwriter() || !c.IsMultiwriter() {
+		if !c.IsMultiwriter() {
 			t.Fatal("expected existing HC-Tree DB via hct_ndbfile to report IsMultiwriter=true")
 		}
 		if probes.Load() != 1 {
@@ -418,7 +418,7 @@ func TestIsMultiwriterDetectionAndCaching(t *testing.T) {
 			dsn:    "file:existing_hct2.db",
 			driver: pragmaProbeDriver{hasUnev: true, unevVal: 0, probes: &probes},
 		}
-		if !c.IsMultiwriter() || !c.IsMultiwriter() {
+		if !c.IsMultiwriter() {
 			t.Fatal("expected existing HC-Tree DB via hct_try_before_unevict to report IsMultiwriter=true")
 		}
 		if probes.Load() != 2 {
@@ -432,7 +432,7 @@ func TestIsMultiwriterDetectionAndCaching(t *testing.T) {
 			dsn:    "file:regular.db?_journal=WAL",
 			driver: pragmaProbeDriver{probes: &probes},
 		}
-		if c.IsMultiwriter() || c.IsMultiwriter() {
+		if c.IsMultiwriter() {
 			t.Fatal("expected regular SQLite DB to report IsMultiwriter=false")
 		}
 		if probes.Load() != 2 {
@@ -939,7 +939,7 @@ func TestAutocommitOutboxPublisherBusyRetriesExecCommitDDLAndReturning(t *testin
 	if _, err := db.ExecContext(context.Background(), "INSERT INTO users (id, name) VALUES (?, ?)", int64(1), "Alice"); err != nil {
 		t.Fatalf("INSERT after busy retries failed: %v", err)
 	}
-	published = waitForPublishedCount(t, recPub, 2)
+	waitForPublishedCount(t, recPub, 2)
 	time.Sleep(30 * time.Millisecond) // verify no extra duplicate outbox records arrive
 	published = recPub.snapshot()
 	if len(published) != 2 {
@@ -964,7 +964,7 @@ func TestAutocommitOutboxPublisherBusyRetriesExecCommitDDLAndReturning(t *testin
 	if retID != 2 || retName != "Bob" {
 		t.Fatalf("RETURNING got (%d, %q), want (2, \"Bob\")", retID, retName)
 	}
-	published = waitForPublishedCount(t, recPub, 3)
+	waitForPublishedCount(t, recPub, 3)
 	time.Sleep(30 * time.Millisecond)
 	published = recPub.snapshot()
 	if len(published) != 3 || len(published[2].Changes) != 1 {
@@ -994,7 +994,7 @@ func TestAutocommitOutboxPublisherBusyRetriesExecCommitDDLAndReturning(t *testin
 		t.Fatalf("concurrent writer failed: %v", wErr)
 	}
 
-	published = waitForPublishedCount(t, recPub, 3+workers)
+	waitForPublishedCount(t, recPub, 3+workers)
 	time.Sleep(30 * time.Millisecond)
 	published = recPub.snapshot()
 	if len(published) != 3+workers {

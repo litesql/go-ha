@@ -28,7 +28,7 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-var ErrTimedOut = errors.New("Timed out")
+var ErrTimedOut = errors.New("timed out")
 
 const defaultGrpcQueryChunkSize = 512
 
@@ -630,10 +630,6 @@ func (c *Conn) recoverTwoPhase(ctx context.Context) (retErr error) {
 	setOperationRoute(ctx, "two_phase_commit")
 	defer func() { finish(retErr) }()
 	return recoverer.RecoverTwoPhaseCommits(ctx)
-}
-
-func (c *Conn) execLocalTwoPhase(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	return c.execLocalTwoPhaseWithDDL(ctx, query, args, "")
 }
 
 func (c *Conn) execLocalTwoPhaseWithDDL(ctx context.Context, query string, args []driver.NamedValue, ddlSQL string) (driver.Result, error) {
@@ -1558,129 +1554,6 @@ func (tx *txLocal) Rollback() (retErr error) {
 		tx.c.clearChangeSet()
 	}
 	return tx.Tx.Rollback()
-}
-
-type twoPhaseRows struct {
-	driver.Rows
-	tx       *txLocal
-	finished bool
-}
-
-func (r *twoPhaseRows) Next(dest []driver.Value) error {
-	err := r.Rows.Next(dest)
-	if errors.Is(err, io.EOF) {
-		if rows, ok := r.Rows.(driver.RowsNextResultSet); ok && rows.HasNextResultSet() {
-			return io.EOF
-		}
-		return r.finish(true)
-	}
-	if err != nil {
-		return errors.Join(err, r.finish(false))
-	}
-	return nil
-}
-
-func (r *twoPhaseRows) Close() error {
-	if r.finished {
-		return nil
-	}
-	dest := make([]driver.Value, len(r.Rows.Columns()))
-	for {
-		for {
-			err := r.Rows.Next(dest)
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			if err != nil {
-				return errors.Join(err, r.finish(false))
-			}
-		}
-		rows, ok := r.Rows.(driver.RowsNextResultSet)
-		if !ok || !rows.HasNextResultSet() {
-			err := r.finish(true)
-			if errors.Is(err, io.EOF) {
-				return nil
-			}
-			return err
-		}
-		if err := rows.NextResultSet(); err != nil {
-			return errors.Join(err, r.finish(false))
-		}
-	}
-}
-
-func (r *twoPhaseRows) finish(commit bool) error {
-	if r.finished {
-		return nil
-	}
-	r.finished = true
-	closeErr := r.Rows.Close()
-	if !commit || closeErr != nil {
-		return errors.Join(closeErr, r.tx.Rollback())
-	}
-	if err := r.tx.Commit(); err != nil {
-		return err
-	}
-	return io.EOF
-}
-
-func (r *twoPhaseRows) HasNextResultSet() bool {
-	rows, ok := r.Rows.(driver.RowsNextResultSet)
-	return ok && rows.HasNextResultSet()
-}
-
-func (r *twoPhaseRows) NextResultSet() error {
-	rows, ok := r.Rows.(driver.RowsNextResultSet)
-	if !ok {
-		return io.EOF
-	}
-	if err := rows.NextResultSet(); err != nil {
-		if errors.Is(err, io.EOF) {
-			return r.finish(true)
-		}
-		return errors.Join(err, r.finish(false))
-	}
-	return nil
-}
-
-func (r *twoPhaseRows) ColumnTypeDatabaseTypeName(index int) string {
-	rows, ok := r.Rows.(driver.RowsColumnTypeDatabaseTypeName)
-	if !ok {
-		return ""
-	}
-	return rows.ColumnTypeDatabaseTypeName(index)
-}
-
-func (r *twoPhaseRows) ColumnTypeLength(index int) (int64, bool) {
-	rows, ok := r.Rows.(driver.RowsColumnTypeLength)
-	if !ok {
-		return 0, false
-	}
-	return rows.ColumnTypeLength(index)
-}
-
-func (r *twoPhaseRows) ColumnTypeNullable(index int) (bool, bool) {
-	rows, ok := r.Rows.(driver.RowsColumnTypeNullable)
-	if !ok {
-		return false, false
-	}
-	return rows.ColumnTypeNullable(index)
-}
-
-func (r *twoPhaseRows) ColumnTypePrecisionScale(index int) (int64, int64, bool) {
-	rows, ok := r.Rows.(driver.RowsColumnTypePrecisionScale)
-	if !ok {
-		return 0, 0, false
-	}
-	return rows.ColumnTypePrecisionScale(index)
-}
-
-func (r *twoPhaseRows) ColumnTypeScanType(index int) reflect.Type {
-	rows, ok := r.Rows.(driver.RowsColumnTypeScanType)
-	if !ok {
-		return reflect.TypeOf(new(any)).Elem()
-	}
-	return rows.ColumnTypeScanType(index)
 }
 
 type txProxied struct {
